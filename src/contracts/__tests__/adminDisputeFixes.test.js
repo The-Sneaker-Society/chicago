@@ -525,6 +525,41 @@ describe("getAdminContracts", () => {
     const everything = await contractService.getAdminContracts({ status: "ALL" });
     expect(everything.total).toBe(7);
   });
+
+  test("paid canceled contracts add net GMV/payout/profit; unpaid pre-payment cancels stay excluded", async () => {
+    const unpaidCanceled = make(contractStatus.canceled);
+    // Split/return-for-refund resolution: $230 gross, $165.70 refunded,
+    // $25 payout, -$6.97 realized net profit.
+    const paidCanceled = {
+      _id: "paid-cancel",
+      status: contractStatus.canceled,
+      payoutStatus: payoutStatus.paid,
+      proposedPrice: 175,
+      price: null,
+      shippingFee: 24.5,
+      insuranceFee: 16.5,
+      taxFee: 14.0,
+      labelCostActual: 22.8,
+      payoutAmount: 25.0,
+      platformFee: 0,
+      refundedAmount: 165.7,
+      createdAt: new Date("2026-01-01"),
+    };
+
+    contractRepository.findAll.mockResolvedValue([unpaidCanceled]);
+    const unpaidOnly = await contractService.getAdminContracts({});
+    expect(unpaidOnly.metrics.totalVolume).toBe(0);
+    expect(unpaidOnly.metrics.totalPayouts).toBe(0);
+    expect(unpaidOnly.metrics.totalNetProfit).toBe(0);
+
+    contractRepository.findAll.mockResolvedValue([unpaidCanceled, paidCanceled]);
+    const { metrics } = await contractService.getAdminContracts({});
+    // Net GMV after refunds: 230.00 - 165.70 = 64.30
+    expect(metrics.totalVolume).toBe(64.3);
+    expect(metrics.totalPayouts).toBe(25.0);
+    expect(metrics.totalNetProfit).toBe(-6.97);
+    expect(metrics.inFlightCount).toBe(0);
+  });
 });
 
 describe("writeOffMemberDebt & memberLedgerEntries", () => {
@@ -875,6 +910,84 @@ describe("transitionTo with expectedStatus", () => {
         expectedStatus: contractStatus.readyToShip,
       })
     ).rejects.toThrow(contractErrors.BAD_TRANSITION);
+  });
+});
+
+describe("getAdminContracts timeframe filtering", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    contractRepository.findAll.mockReset();
+  });
+
+  const mk = (overrides = {}) => ({
+    _id: overrides._id || Math.random().toString(36).slice(2),
+    orderRef: overrides.orderRef || "SS-1",
+    status: overrides.status || contractStatus.completed,
+    createdAt: overrides.createdAt,
+    paymentStatus: overrides.paymentStatus || "paid",
+    stripePaymentIntentId: overrides.stripePaymentIntentId || "pi_x",
+    price: overrides.price ?? 100,
+    shippingFee: overrides.shippingFee ?? 10,
+    insuranceFee: overrides.insuranceFee ?? 5,
+    taxFee: overrides.taxFee ?? 0,
+    payoutAmount: overrides.payoutAmount ?? 85,
+    platformFee: overrides.platformFee ?? 15,
+    refundedAmount: overrides.refundedAmount ?? 0,
+    shoeDetails: overrides.shoeDetails || { brand: "Nike", model: "Dunk" },
+  });
+
+  test("filters metrics and items by timeframe (30D, MTD, YTD, 1Y, ALL)", async () => {
+    const now = new Date("2026-06-15T12:00:00Z");
+    jest.useFakeTimers().setSystemTime(now);
+
+    const in30d = mk({ _id: "a", createdAt: "2026-06-01T00:00:00Z", orderRef: "SS-30D" });
+    const inMtdOnly = mk({ _id: "b", createdAt: "2026-06-02T00:00:00Z", orderRef: "SS-MTD" }); // also in 30d
+    const inYtdOnly = mk({ _id: "c", createdAt: "2026-02-01T00:00:00Z", orderRef: "SS-YTD" });
+    const lastYear = mk({ _id: "d", createdAt: "2025-12-01T00:00:00Z", orderRef: "SS-1Y" });
+    const old = mk({ _id: "e", createdAt: "2024-01-01T00:00:00Z", orderRef: "SS-OLD" });
+    contractRepository.findAll.mockResolvedValue([in30d, inMtdOnly, inYtdOnly, lastYear, old]);
+
+    const r30 = await contractService.getAdminContracts({ timeframe: "30D" });
+    expect(r30.items.map((i) => i.orderRef).sort()).toEqual(["SS-30D", "SS-MTD"]);
+    expect(r30.total).toBe(2);
+    expect(r30.metrics.completedCount).toBe(2);
+
+    const rMtd = await contractService.getAdminContracts({ timeframe: "MTD" });
+    expect(rMtd.items.map((i) => i.orderRef).sort()).toEqual(["SS-30D", "SS-MTD"]);
+    expect(rMtd.total).toBe(2);
+
+    const rYtd = await contractService.getAdminContracts({ timeframe: "YTD" });
+    expect(rYtd.items.map((i) => i.orderRef).sort()).toEqual(["SS-30D", "SS-MTD", "SS-YTD"]);
+    expect(rYtd.total).toBe(3);
+    expect(rYtd.metrics.completedCount).toBe(3);
+
+    const r1y = await contractService.getAdminContracts({ timeframe: "1Y" });
+    expect(r1y.items.map((i) => i.orderRef).sort()).toEqual(["SS-1Y", "SS-30D", "SS-MTD", "SS-YTD"]);
+    expect(r1y.total).toBe(4);
+
+    const rAll = await contractService.getAdminContracts({ timeframe: "ALL" });
+    expect(rAll.total).toBe(5);
+    expect(rAll.metrics.completedCount).toBe(5);
+
+    const rDefault = await contractService.getAdminContracts({});
+    expect(rDefault.total).toBe(5);
+
+    jest.useRealTimers();
+  });
+
+  test("timeframe is case-insensitive and unknown falls back to ALL", async () => {
+    const now = new Date("2026-06-15T12:00:00Z");
+    jest.useFakeTimers().setSystemTime(now);
+    contractRepository.findAll.mockResolvedValue([
+      mk({ _id: "a", createdAt: "2026-06-01T00:00:00Z" }),
+      mk({ _id: "b", createdAt: "2024-01-01T00:00:00Z" }),
+    ]);
+
+    const lower = await contractService.getAdminContracts({ timeframe: "30d" });
+    expect(lower.total).toBe(1);
+    const unknown = await contractService.getAdminContracts({ timeframe: "BOGUS" });
+    expect(unknown.total).toBe(2);
+    jest.useRealTimers();
   });
 });
 

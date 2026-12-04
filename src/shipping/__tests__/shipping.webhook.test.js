@@ -118,15 +118,16 @@ describe("handleShippoWebhook cancellation guards", () => {
     });
 
     shippingService.normalizeTrackingStatus.mockReturnValue("delivered");
-    contractRepository.updateById.mockResolvedValue({});
+    contractRepository.updateIfStatus.mockResolvedValue({});
 
     req = { body: {} };
 
     await handleShippoWebhook(req, res);
 
     expect(res.sendStatus).toHaveBeenCalledWith(200);
-    expect(contractRepository.updateById).toHaveBeenCalledWith(
+    expect(contractRepository.updateIfStatus).toHaveBeenCalledWith(
       "c_return",
+      contractStatus.returnShipped,
       expect.objectContaining({ status: contractStatus.deliveredToUser })
     );
   });
@@ -139,6 +140,7 @@ describe("handleShippoWebhook manual-review / completed guards", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     contractRepository.updateById.mockResolvedValue({});
+    contractRepository.updateIfStatus.mockResolvedValue({});
     res = { status: jest.fn().mockReturnThis(), send: jest.fn(), sendStatus: jest.fn() };
     logSpy = jest.spyOn(console, "log").mockImplementation(() => {});
   });
@@ -225,8 +227,9 @@ describe("handleShippoWebhook manual-review / completed guards", () => {
 
     it("still advances normal in-flight contracts", async () => {
       await track({ _id: "c1", status: contractStatus.readyToShip, timeline: [] }, "inbound", "in_transit");
-      expect(contractRepository.updateById).toHaveBeenCalledWith(
+      expect(contractRepository.updateIfStatus).toHaveBeenCalledWith(
         "c1",
+        contractStatus.readyToShip,
         expect.objectContaining({ status: contractStatus.inboundShipped })
       );
     });
@@ -284,7 +287,12 @@ describe("handleShippoWebhook manual-review / completed guards", () => {
 
     it("RETURN_SHIPPED still opens the 72h window exactly once", async () => {
       await track({ _id: "c1", status: contractStatus.returnShipped }, "outbound", "delivered");
-      const update = contractRepository.updateById.mock.calls[0][1];
+      expect(contractRepository.updateIfStatus).toHaveBeenCalledWith(
+        "c1",
+        contractStatus.returnShipped,
+        expect.any(Object)
+      );
+      const update = contractRepository.updateIfStatus.mock.calls[0][2];
       expect(update.status).toBe(contractStatus.deliveredToUser);
       expect(update.payoutEligibleAt).toBeInstanceOf(Date);
       expect(update.$push.timeline.$each.map((e) => e.event)).toEqual([
@@ -296,6 +304,79 @@ describe("handleShippoWebhook manual-review / completed guards", () => {
     it("other statuses (e.g. DELIVERED_TO_USER) remain no-ops", async () => {
       await track({ _id: "c1", status: contractStatus.deliveredToUser }, "outbound", "delivered");
       expect(contractRepository.updateById).not.toHaveBeenCalled();
+      expect(contractRepository.updateIfStatus).not.toHaveBeenCalled();
+    });
+
+    it("AWAITING_RETURN_FOR_REFUND sets pendingResolution.returnDeliveredAt and logs RETURN_FOR_REFUND_DELIVERED without changing status", async () => {
+      await track(
+        {
+          _id: "c_ret",
+          status: contractStatus.awaitingReturnForRefund,
+          pendingResolution: { refundCents: 10000, returnDeliveredAt: null },
+          timeline: [{ event: contractEvent.returnForRefundApproved }],
+        },
+        "outbound",
+        "delivered"
+      );
+
+      expect(contractRepository.updateIfStatus).toHaveBeenCalledTimes(1);
+      const [id, expectedStatus, update] = contractRepository.updateIfStatus.mock.calls[0];
+      expect(id).toBe("c_ret");
+      expect(expectedStatus).toBe(contractStatus.awaitingReturnForRefund);
+      expect(update).not.toHaveProperty("status");
+      expect(update["pendingResolution.returnDeliveredAt"]).toBeInstanceOf(Date);
+      expect(update.$push.timeline).toEqual({
+        event: contractEvent.returnForRefundDelivered,
+        date: expect.any(Date),
+        reason: "Return shipment delivered — ready to complete refund",
+      });
+    });
+
+    it("AWAITING_RETURN_FOR_REFUND delivery is idempotent when returnDeliveredAt is already set", async () => {
+      await track(
+        {
+          _id: "c_ret",
+          status: contractStatus.awaitingReturnForRefund,
+          pendingResolution: { refundCents: 10000, returnDeliveredAt: new Date() },
+          timeline: [],
+        },
+        "outbound",
+        "delivered"
+      );
+      expect(contractRepository.updateIfStatus).not.toHaveBeenCalled();
+      expect(contractRepository.updateById).not.toHaveBeenCalled();
+    });
+
+    it("AWAITING_RETURN_FOR_REFUND delivery is idempotent when RETURN_FOR_REFUND_DELIVERED is already on timeline", async () => {
+      await track(
+        {
+          _id: "c_ret",
+          status: contractStatus.awaitingReturnForRefund,
+          pendingResolution: { refundCents: 10000, returnDeliveredAt: null },
+          timeline: [{ event: contractEvent.returnForRefundDelivered }],
+        },
+        "outbound",
+        "delivered"
+      );
+      expect(contractRepository.updateIfStatus).not.toHaveBeenCalled();
+      expect(contractRepository.updateById).not.toHaveBeenCalled();
+    });
+
+    it("transit scan on AWAITING_RETURN_FOR_REFUND never overwrites status", async () => {
+      await track(
+        {
+          _id: "c_ret",
+          status: contractStatus.awaitingReturnForRefund,
+          timeline: [],
+        },
+        "outbound",
+        "in_transit"
+      );
+      expect(contractRepository.updateIfStatus).not.toHaveBeenCalled();
+      expect(contractRepository.updateById).toHaveBeenCalledTimes(1);
+      const update = contractRepository.updateById.mock.calls[0][1];
+      expect(update).not.toHaveProperty("status");
+      expect(update.$push.timeline.event).toBe(contractEvent.returnShipped);
     });
   });
 });

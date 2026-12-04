@@ -286,12 +286,19 @@ describe("Escrow & Dispute (plan-escrow-dispute.md §1–4, §6)", () => {
       ).rejects.toThrow(contractErrors.CONTRACT_NOT_FOUND);
     });
 
-    test("findFlagged queries UNDER_MANUAL_REVIEW (real predicate)", async () => {
+    test("findFlagged queries UNDER_MANUAL_REVIEW and AWAITING_RETURN_FOR_REFUND (real predicate)", async () => {
       const ContractModel = (await import("../../models/Contract.model.js")).default;
       ContractModel.find.mockResolvedValue([{ _id: "c1" }]);
       const realRepo = jest.requireActual("../contract.repository.js").contractRepository;
       const flagged = await realRepo.findFlagged();
-      expect(ContractModel.find).toHaveBeenCalledWith({ status: "UNDER_MANUAL_REVIEW" });
+      expect(ContractModel.find).toHaveBeenCalledWith({
+        status: {
+          $in: [
+            contractStatus.underManualReview,
+            contractStatus.awaitingReturnForRefund,
+          ],
+        },
+      });
       expect(flagged).toHaveLength(1);
     });
   });
@@ -451,8 +458,9 @@ describe("Escrow & Dispute (plan-escrow-dispute.md §1–4, §6)", () => {
       await handleShippoWebhook({ body: {} }, res);
 
       expect(res.sendStatus).toHaveBeenCalledWith(200);
-      expect(contractRepository.updateById).toHaveBeenCalledWith(
+      expect(contractRepository.updateIfStatus).toHaveBeenCalledWith(
         "c1",
+        contractStatus.returnShipped,
         expect.objectContaining({
           status: contractStatus.deliveredToUser,
           payoutEligibleAt: expect.any(Date),
@@ -490,6 +498,7 @@ describe("Escrow & Dispute (plan-escrow-dispute.md §1–4, §6)", () => {
 
       expect(res.sendStatus).toHaveBeenCalledWith(200);
       expect(contractRepository.updateById).not.toHaveBeenCalled();
+      expect(contractRepository.updateIfStatus).not.toHaveBeenCalled();
     });
   });
 

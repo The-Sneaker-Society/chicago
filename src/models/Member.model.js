@@ -85,6 +85,14 @@ const MemberSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    debtCapOverrideCents: {
+      type: Number,
+      default: null,
+    },
+    banReason: {
+      type: String,
+      default: null,
+    },
     following: [
       {
         type: mongoose.Schema.Types.ObjectId,

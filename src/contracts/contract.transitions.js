@@ -18,6 +18,7 @@ export const TRANSITIONS = Object.freeze({
   [contractStatus.underManualReview]: [
     contractStatus.canceled,
     contractStatus.completed,
+    contractStatus.awaitingReturnForRefund,
     // Dismiss-to-resume targets: the full disputable set (flag is reversible).
     contractStatus.readyToShip,
     contractStatus.inboundShipped,
@@ -26,6 +27,10 @@ export const TRANSITIONS = Object.freeze({
     contractStatus.readyForReturn,
     contractStatus.returnShipped,
     contractStatus.deliveredToUser,
+  ],
+  [contractStatus.awaitingReturnForRefund]: [
+    contractStatus.canceled,
+    contractStatus.underManualReview,
   ],
   [contractStatus.canceled]: [],
   [contractStatus.completed]: [],

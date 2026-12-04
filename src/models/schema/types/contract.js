@@ -17,6 +17,7 @@ const contractTypeDefs = gql`
     COMPLETED
     CANCELED
     UNDER_MANUAL_REVIEW
+    AWAITING_RETURN_FOR_REFUND
   }
 
   type MemberContractStatus {
@@ -32,6 +33,7 @@ const contractTypeDefs = gql`
     completed: String!
     canceled: String!
     underManualReview: String!
+    awaitingReturnForRefund: String!
   }
 
   type SelectedServiceMenuItem {
@@ -91,10 +93,22 @@ const contractTypeDefs = gql`
     paidAt: String
     preDisputeStatus: String
     preDisputePayoutStatus: String
+    pendingResolution: PendingResolution
     selectedServiceMenuItem: SelectedServiceMenuItem
     pnl: ContractPnL
     createdAt: String
     updatedAt: String
+  }
+
+  type PendingResolution {
+    refundCents: Int
+    payoutCents: Int
+    banUser: Boolean
+    banMember: Boolean
+    reason: String
+    approvedBy: String
+    approvedAt: String
+    returnDeliveredAt: String
   }
 
   type TrackingDetails {
@@ -126,6 +140,8 @@ const contractTypeDefs = gql`
     inside: [PhotoDetail]
     tongue: [PhotoDetail]
     box: [PhotoDetail]
+    sizeTag: [PhotoDetail]
+    boxLabel: [PhotoDetail]
     other: [PhotoDetail]
   }
 
@@ -195,6 +211,8 @@ const contractTypeDefs = gql`
     inside: [PhotoInputItem]
     tongue: [PhotoInputItem]
     box: [PhotoInputItem]
+    sizeTag: [PhotoInputItem]
+    boxLabel: [PhotoInputItem]
     other: [PhotoInputItem]
   }
 
@@ -312,6 +330,7 @@ const contractTypeDefs = gql`
     taxFee: Float!
     payoutAmount: Float!
     platformFee: Float!
+    refundedAmount: Float!
     actualLabelCost: Float!
     actualInsurancePremium: Float!
     estimatedStripeFee: Float!
@@ -340,6 +359,7 @@ const contractTypeDefs = gql`
     memberPriorDisputes: Int
     createdAt: String!
     severityScore: Float
+    returnDeliveredAt: String
   }
 
   type DisputeQueueResponse {
@@ -383,6 +403,57 @@ const contractTypeDefs = gql`
     metrics: AdminContractsMetrics!
   }
 
+  type MemberDebtStatus {
+    outstandingCents: Int!
+    capCents: Int!
+    capOverrideCents: Int
+    isOverCap: Boolean!
+  }
+
+  type UserDisputeSummary {
+    id: ID!
+    orderRef: String
+    status: String!
+    shoeBrand: String
+    shoeModel: String
+    servicePrice: Float
+    declaredMarketValue: Float
+    resolutionOutcome: String
+    updatedAt: String
+  }
+
+  type AccountStatus {
+    isBanned: Boolean!
+    role: String!
+    suspendedAt: String
+    banReason: String
+    disputes: [UserDisputeSummary!]!
+  }
+
+  type UserDisputeTimelineItem {
+    event: String!
+    date: String
+    publicNote: String
+  }
+
+  type UserDisputeDetail {
+    id: ID!
+    orderRef: String
+    status: String!
+    payoutStatus: String
+    shoeBrand: String
+    shoeModel: String
+    servicePrice: Float
+    declaredMarketValue: Float
+    counterpartyDisplayName: String
+    inboundTracking: TrackingDetails
+    outboundTracking: TrackingDetails
+    resolutionOutcome: String
+    timeline: [UserDisputeTimelineItem!]!
+    createdAt: String
+    updatedAt: String
+  }
+
   type Query {
     contracts: [Contract!]!
     contractById(id: ID): Contract!
@@ -392,9 +463,12 @@ const contractTypeDefs = gql`
     getContractList: [ContractListItem!]!
     adminDisputeQueue(limit: Int, offset: Int): DisputeQueueResponse!
     adminDisputeDetail(orderRef: String!): DisputeDetail!
-    adminContracts(status: String, search: String, limit: Int, offset: Int): AdminContractsResponse!
+    adminContracts(status: String, search: String, timeframe: String, limit: Int, offset: Int): AdminContractsResponse!
     memberOutstandingDebt(memberId: ID!): Float!
     memberLedgerEntries(memberId: ID!): [MemberLedgerEntry!]!
+    memberDebtStatus(memberId: ID!): MemberDebtStatus!
+    myAccountStatus: AccountStatus!
+    myDisputeView(orderRef: String!): UserDisputeDetail
   }
 
   type Mutation {
@@ -420,6 +494,9 @@ const contractTypeDefs = gql`
     chargeMemberDebt(memberId: ID!, contractId: ID!, type: String, amountCents: Int!, reason: String): ID!
     writeOffMemberDebt(entryId: ID!, reason: String): Boolean!
     dismissDispute(contractId: ID!, resumeStatus: String, banUser: Boolean, banMember: Boolean, reason: String): Boolean!
+    approveReturnForRefund(contractId: ID!, refundCents: Int!, payoutCents: Int, banUser: Boolean, banMember: Boolean, reason: String): Boolean!
+    completeReturnForRefund(contractId: ID!): Boolean!
+    setMemberDebtCapOverride(memberId: ID!, capCents: Int): Boolean!
   }
 `;
 

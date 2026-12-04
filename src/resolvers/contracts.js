@@ -1,7 +1,14 @@
 import { ForbiddenError, UserInputError } from "apollo-server-core";
 import { contractService } from "../contracts/contract.service.js";
 import { contractErrors } from "../contracts/contract.constants.js";
-import { requireAuth, requireClient, requireMember, requireAdmin } from "../auth/guards.js";
+import { ledgerErrors } from "../member-ledger/member-ledger.constants.js";
+import {
+  requireAuth,
+  requireAuthAllowBanned,
+  requireClient,
+  requireMember,
+  requireAdmin,
+} from "../auth/guards.js";
 
 import pubsub from "../pubsub";
 
@@ -115,6 +122,7 @@ const Query = {
       return await contractService.getAdminContracts({
         status: args.status,
         search: args.search,
+        timeframe: args.timeframe,
         limit: args.limit,
         offset: args.offset,
       });
@@ -134,6 +142,33 @@ const Query = {
     try {
       return await contractService.memberLedgerEntries(args.memberId);
     } catch (e) {
+      throw new Error(e.message || e);
+    }
+  }),
+  memberDebtStatus: requireAdmin(async (parent, args, ctx) => {
+    try {
+      return await contractService.getMemberDebtStatus(args.memberId);
+    } catch (e) {
+      if (e.message === contractErrors.MEMBER_NOT_FOUND) {
+        throw new UserInputError("Member not found");
+      }
+      throw new Error(e.message || e);
+    }
+  }),
+  myAccountStatus: requireAuthAllowBanned(async (parent, args, ctx) => {
+    try {
+      return await contractService.getMyAccountStatus(ctx);
+    } catch (e) {
+      throw new Error(e.message || e);
+    }
+  }),
+  myDisputeView: requireAuthAllowBanned(async (parent, args, ctx) => {
+    try {
+      return await contractService.getMyDisputeView(args.orderRef, ctx);
+    } catch (e) {
+      if (e.message === contractErrors.CONTRACT_NOT_FOUND) {
+        throw new UserInputError("Contract not found");
+      }
       throw new Error(e.message || e);
     }
   }),
@@ -170,6 +205,16 @@ const Mutation = {
       }
       if (e.message === contractErrors.ACCOUNT_SUSPENDED) {
         throw new ForbiddenError("Account has been suspended");
+      }
+      if (e.message === contractErrors.HIGH_VALUE_PHOTOS_REQUIRED) {
+        throw new UserInputError(
+          "High-value orders ($300+) require a size tag photo (and box label photo when box is included)"
+        );
+      }
+      if (e.message === contractErrors.MEMBER_DEBT_CAP_EXCEEDED) {
+        throw new UserInputError(
+          "This restorer cannot accept new orders until their outstanding account balance is resolved"
+        );
       }
       throw new Error(e);
     }
@@ -650,6 +695,81 @@ const Mutation = {
       throw new Error(e.message || e);
     }
   }),
+  approveReturnForRefund: requireAdmin(async (parent, args, ctx) => {
+    try {
+      const adminActor = `admin:${ctx.userId}`;
+      return await contractService.approveReturnForRefund(args.contractId, {
+        refundCents: args.refundCents,
+        payoutCents: args.payoutCents,
+        banUser: args.banUser,
+        banMember: args.banMember,
+        reason: args.reason,
+        adminActor,
+      });
+    } catch (e) {
+      if (e.message === contractErrors.CONTRACT_NOT_FOUND) {
+        throw new UserInputError("Contract not found");
+      }
+      if (e.message === contractErrors.DISPUTE_NOT_OPEN) {
+        throw new UserInputError("Contract is not under manual review");
+      }
+      if (e.message === contractErrors.INVALID_SPLIT_AMOUNT) {
+        throw new UserInputError(
+          "Invalid split amounts: total exceeds captured amount or negative"
+        );
+      }
+      if (e.message === contractErrors.MEMBER_STRIPE_NOT_CONNECTED) {
+        throw new Error("Member has not connected Stripe");
+      }
+      throw new Error(e.message || e);
+    }
+  }),
+  completeReturnForRefund: requireAdmin(async (parent, args, ctx) => {
+    try {
+      const adminActor = `admin:${ctx.userId}`;
+      return await contractService.completeReturnForRefund(args.contractId, {
+        adminActor,
+      });
+    } catch (e) {
+      if (e.message === contractErrors.CONTRACT_NOT_FOUND) {
+        throw new UserInputError("Contract not found");
+      }
+      if (e.message === contractErrors.RETURN_NOT_AWAITING) {
+        throw new UserInputError("Contract is not awaiting return for refund");
+      }
+      if (e.message === contractErrors.INVALID_SPLIT_AMOUNT) {
+        throw new UserInputError(
+          "Invalid split amounts: total exceeds captured amount or negative"
+        );
+      }
+      if (e.message === contractErrors.MEMBER_STRIPE_NOT_CONNECTED) {
+        throw new Error("Member has not connected Stripe");
+      }
+      if (
+        e.message === contractErrors.PAYOUT_SETTLEMENT_FAILED ||
+        e.message === contractErrors.LEDGER_CONCURRENT_MODIFICATION
+      ) {
+        throw new Error(e.message);
+      }
+      throw new Error(e.message || e);
+    }
+  }),
+  setMemberDebtCapOverride: requireAdmin(async (parent, args, ctx) => {
+    try {
+      return await contractService.setMemberDebtCapOverride(
+        args.memberId,
+        args.capCents
+      );
+    } catch (e) {
+      if (e.message === contractErrors.MEMBER_NOT_FOUND) {
+        throw new UserInputError("Member not found");
+      }
+      if (e.message === ledgerErrors.INVALID_AMOUNT) {
+        throw new UserInputError("Invalid debt cap amount");
+      }
+      throw new Error(e.message || e);
+    }
+  }),
 };
 
 const Contract = {
@@ -658,6 +778,24 @@ const Contract = {
   pnl(parent, args, ctx) {
     if (ctx?.role !== "admin") return null;
     return contractService.computeContractPnL(parent);
+  },
+  // Pending return-for-refund ruling contains admin memos & ban flags — admin-only.
+  pendingResolution(parent, args, ctx) {
+    if (ctx?.role !== "admin") return null;
+    const pr = parent?.pendingResolution;
+    if (!pr) return null;
+    return {
+      refundCents: pr.refundCents ?? null,
+      payoutCents: pr.payoutCents ?? null,
+      banUser: pr.banUser ?? null,
+      banMember: pr.banMember ?? null,
+      reason: pr.reason ?? null,
+      approvedBy: pr.approvedBy ?? null,
+      approvedAt: pr.approvedAt ? new Date(pr.approvedAt).toISOString() : null,
+      returnDeliveredAt: pr.returnDeliveredAt
+        ? new Date(pr.returnDeliveredAt).toISOString()
+        : null,
+    };
   },
   async member(parent, args, ctx, info) {
     try {

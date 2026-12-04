@@ -24,3 +24,35 @@ export const ledgerErrors = Object.freeze({
   ENTRY_NOT_FOUND: "ENTRY_NOT_FOUND",
   ENTRY_NOT_OUTSTANDING: "ENTRY_NOT_OUTSTANDING",
 });
+
+// Configurable soft debt cap (cents): blocks new contracts for members
+// whose outstanding ledger balance reaches or exceeds the cap.
+// Override priority: member.debtCapOverrideCents > env > default ($50).
+// Setting override to 0 disables enforcement for that member.
+export const DEFAULT_MEMBER_DEBT_SOFT_CAP_CENTS = 5000;
+
+const parseNonNegativeInt = (val) => {
+  if (val === null || val === undefined) return null;
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    return Number.isInteger(n) && n >= 0 ? n : null;
+  }
+  if (typeof val === "number") {
+    return Number.isInteger(val) && val >= 0 ? val : null;
+  }
+  return null;
+};
+
+export function getMemberDebtCapCents(member) {
+  const memberOverride = parseNonNegativeInt(member?.debtCapOverrideCents);
+  if (memberOverride !== null) {
+    return memberOverride;
+  }
+  const envCap = parseNonNegativeInt(process.env.MEMBER_DEBT_SOFT_CAP_CENTS);
+  if (envCap !== null) {
+    return envCap;
+  }
+  return DEFAULT_MEMBER_DEBT_SOFT_CAP_CENTS;
+}

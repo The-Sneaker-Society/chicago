@@ -1,5 +1,10 @@
 jest.mock("../../utils/redis/stripeSubscritpitonCache", () => ({ syncStripeDataToKV: jest.fn() }));
-jest.mock("../../models/Contract.model", () => ({ findById: jest.fn(), findByIdAndUpdate: jest.fn() }));
+jest.mock("../../models/Contract.model", () => ({
+  findById: jest.fn(),
+  findOne: jest.fn(),
+  findByIdAndUpdate: jest.fn(),
+  findOneAndUpdate: jest.fn(),
+}));
 jest.mock("../../models/Messages.Model", () => ({ findOneAndUpdate: jest.fn().mockResolvedValue(null) }));
 jest.mock("../../pubsub", () => ({ default: { publish: jest.fn() }, publish: jest.fn() }));
 jest.mock("../config.js", () => ({
@@ -23,7 +28,15 @@ jest.mock("../../shipping/shipping.repository.js", () => ({
 }));
 
 import ContractModel from "../../models/Contract.model.js";
-import { computePayoutAmount, ensureLabels } from "../stripeWebhookHandler.js";
+import {
+  computePayoutAmount,
+  ensureLabels,
+  handleStripeWebhook,
+  allowedEvents,
+} from "../stripeWebhookHandler.js";
+import { stripe } from "../config.js";
+import { syncStripeDataToKV } from "../../utils/redis/stripeSubscritpitonCache";
+import { contractStatus, contractEvent, payoutStatus } from "../../contracts/contract.constants.js";
 import { shippingService } from "../../shipping/shipping.service.js";
 import { shippingRepository } from "../../shipping/shipping.repository.js";
 
@@ -161,5 +174,274 @@ describe("ensureLabels cancellation guard", () => {
 
     expect(shippingService.createInboundLabel).toHaveBeenCalledTimes(1);
     expect(shippingService.createOutboundLabel).not.toHaveBeenCalled();
+  });
+});
+
+describe("Stripe chargeback webhooks (charge.dispute.created & charge.dispute.closed)", () => {
+  const originalSecret = process.env.STRIPE_WEBHOOK_SECRET;
+  let res;
+  let next;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    process.env.STRIPE_WEBHOOK_SECRET = "whsec_test";
+    res = {
+      status: jest.fn().mockReturnThis(),
+      send: jest.fn(),
+      json: jest.fn(),
+    };
+    next = jest.fn();
+  });
+
+  afterAll(() => {
+    process.env.STRIPE_WEBHOOK_SECRET = originalSecret;
+  });
+
+  const dispatch = async (event) => {
+    stripe.webhooks.constructEvent.mockReturnValue(event);
+    await handleStripeWebhook(
+      { headers: { "stripe-signature": "sig" }, rawBody: "{}" },
+      res,
+      next
+    );
+    expect(next).not.toHaveBeenCalled();
+    expect(res.json).toHaveBeenCalledWith({ received: true });
+  };
+
+  it("includes charge.dispute.created and charge.dispute.closed in allowedEvents", () => {
+    expect(allowedEvents).toContain("charge.dispute.created");
+    expect(allowedEvents).toContain("charge.dispute.closed");
+  });
+
+  it("charge.dispute.created freezes payout, moves active contract to UNDER_MANUAL_REVIEW, preserves preDisputeStatus, and never hits subscription KV sync", async () => {
+    ContractModel.findOne.mockResolvedValue({
+      _id: "c_cb1",
+      status: contractStatus.workInProgress,
+      payoutStatus: payoutStatus.pending,
+      timeline: [],
+    });
+    ContractModel.findOneAndUpdate.mockResolvedValue({});
+
+    await dispatch({
+      type: "charge.dispute.created",
+      data: {
+        object: {
+          id: "dp_123",
+          payment_intent: "pi_cb1",
+          reason: "fraudulent",
+          amount: 18500,
+        },
+      },
+    });
+
+    expect(ContractModel.findOne).toHaveBeenCalledWith({
+      stripePaymentIntentId: "pi_cb1",
+    });
+    expect(ContractModel.findOneAndUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        _id: "c_cb1",
+        status: contractStatus.workInProgress,
+      }),
+      expect.objectContaining({
+        status: contractStatus.underManualReview,
+        payoutStatus: payoutStatus.frozen,
+        preDisputeStatus: contractStatus.workInProgress,
+        preDisputePayoutStatus: payoutStatus.pending,
+        $push: {
+          timeline: expect.objectContaining({
+            event: contractEvent.chargebackOpened,
+            actor: "stripe",
+            reason: "Stripe chargeback dp_123 (fraudulent) for $185.00",
+          }),
+        },
+      })
+    );
+    expect(syncStripeDataToKV).not.toHaveBeenCalled();
+  });
+
+  it("charge.dispute.created does not overwrite status or preDisputeStatus when already UNDER_MANUAL_REVIEW / AWAITING_RETURN_FOR_REFUND / CANCELED", async () => {
+    for (const status of [
+      contractStatus.underManualReview,
+      contractStatus.awaitingReturnForRefund,
+      contractStatus.canceled,
+    ]) {
+      ContractModel.findOneAndUpdate.mockClear();
+      ContractModel.findOne.mockResolvedValue({
+        _id: `c_${status}`,
+        status,
+        payoutStatus: payoutStatus.frozen,
+        preDisputeStatus: contractStatus.readyToShip,
+        timeline: [],
+      });
+
+      await dispatch({
+        type: "charge.dispute.created",
+        data: {
+          object: {
+            id: "dp_456",
+            payment_intent: { id: "pi_obj" },
+            reason: "product_not_received",
+            amount: 5000,
+          },
+        },
+      });
+
+      const [query, update] = ContractModel.findOneAndUpdate.mock.calls[0];
+      expect(query._id).toBe(`c_${status}`);
+      expect(query.status).toBe(status);
+      expect(update.payoutStatus).toBe(payoutStatus.frozen);
+      expect(update).not.toHaveProperty("status");
+      expect(update).not.toHaveProperty("preDisputeStatus");
+      expect(update.$push.timeline.event).toBe(contractEvent.chargebackOpened);
+    }
+  });
+
+  it("charge.dispute.created preserves COMPLETED status and PAID payoutStatus on terminal contracts while recording CHARGEBACK_OPENED", async () => {
+    ContractModel.findOneAndUpdate.mockClear();
+    ContractModel.findOne.mockResolvedValue({
+      _id: "c_completed_paid",
+      status: contractStatus.completed,
+      payoutStatus: payoutStatus.paid,
+      timeline: [],
+    });
+
+    await dispatch({
+      type: "charge.dispute.created",
+      data: {
+        object: {
+          id: "dp_comp1",
+          payment_intent: "pi_comp1",
+          reason: "fraudulent",
+          amount: 22000,
+        },
+      },
+    });
+
+    const [query, update] = ContractModel.findOneAndUpdate.mock.calls[0];
+    expect(query).toEqual(
+      expect.objectContaining({
+        _id: "c_completed_paid",
+        status: contractStatus.completed,
+      })
+    );
+    expect(update).not.toHaveProperty("status");
+    expect(update).not.toHaveProperty("payoutStatus");
+    expect(update).not.toHaveProperty("preDisputeStatus");
+    expect(update).not.toHaveProperty("preDisputePayoutStatus");
+    expect(update.$push.timeline).toEqual(
+      expect.objectContaining({
+        event: contractEvent.chargebackOpened,
+        actor: "stripe",
+        reason: "Stripe chargeback dp_comp1 (fraudulent) for $220.00",
+      })
+    );
+  });
+
+  it("charge.dispute.created is idempotent when dispute.id was already recorded", async () => {
+    ContractModel.findOne.mockResolvedValue({
+      _id: "c_dup",
+      status: contractStatus.underManualReview,
+      payoutStatus: payoutStatus.frozen,
+      timeline: [
+        {
+          event: contractEvent.chargebackOpened,
+          reason: "Stripe chargeback dp_dup (fraudulent) for $100.00",
+        },
+      ],
+    });
+
+    await dispatch({
+      type: "charge.dispute.created",
+      data: {
+        object: {
+          id: "dp_dup",
+          payment_intent: "pi_dup",
+          reason: "fraudulent",
+          amount: 10000,
+        },
+      },
+    });
+
+    expect(ContractModel.findOneAndUpdate).not.toHaveBeenCalled();
+  });
+
+  it("charge.dispute.created gracefully ignores unknown payment_intent or missing payment_intent", async () => {
+    const logSpy = jest.spyOn(console, "log").mockImplementation(() => {});
+    ContractModel.findOne.mockResolvedValue(null);
+
+    await dispatch({
+      type: "charge.dispute.created",
+      data: { object: { id: "dp_miss", payment_intent: "pi_unknown", amount: 1000 } },
+    });
+    expect(ContractModel.findOneAndUpdate).not.toHaveBeenCalled();
+
+    await dispatch({
+      type: "charge.dispute.created",
+      data: { object: { id: "dp_nopi", amount: 1000 } },
+    });
+    expect(ContractModel.findOneAndUpdate).not.toHaveBeenCalled();
+    logSpy.mockRestore();
+  });
+
+  it("charge.dispute.closed records CHARGEBACK_CLOSED once and is idempotent", async () => {
+    ContractModel.findOne.mockResolvedValueOnce({
+      _id: "c_close",
+      status: contractStatus.underManualReview,
+      timeline: [],
+    });
+    ContractModel.findOneAndUpdate.mockResolvedValue({});
+
+    await dispatch({
+      type: "charge.dispute.closed",
+      data: {
+        object: {
+          id: "dp_789",
+          payment_intent: "pi_close",
+          status: "won",
+        },
+      },
+    });
+
+    expect(ContractModel.findOneAndUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        _id: "c_close",
+      }),
+      {
+        $push: {
+          timeline: expect.objectContaining({
+            event: contractEvent.chargebackClosed,
+            actor: "stripe",
+            reason: "Stripe chargeback dp_789 closed (won)",
+          }),
+        },
+      }
+    );
+
+    // Redelivery is idempotent
+    ContractModel.findOneAndUpdate.mockClear();
+    ContractModel.findOne.mockResolvedValueOnce({
+      _id: "c_close",
+      status: contractStatus.underManualReview,
+      timeline: [
+        {
+          event: contractEvent.chargebackClosed,
+          reason: "Stripe chargeback dp_789 closed (won)",
+        },
+      ],
+    });
+
+    await dispatch({
+      type: "charge.dispute.closed",
+      data: {
+        object: {
+          id: "dp_789",
+          payment_intent: "pi_close",
+          status: "won",
+        },
+      },
+    });
+
+    expect(ContractModel.findOneAndUpdate).not.toHaveBeenCalled();
+    expect(syncStripeDataToKV).not.toHaveBeenCalled();
   });
 });

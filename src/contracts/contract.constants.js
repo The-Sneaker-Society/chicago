@@ -28,6 +28,7 @@ export const contractStatus = Object.freeze({
 
   // Exception State
   underManualReview: "UNDER_MANUAL_REVIEW",
+  awaitingReturnForRefund: "AWAITING_RETURN_FOR_REFUND",
 });
 
 // ─── Timeline Events (The Audit Trail) ───────────────────────
@@ -61,6 +62,11 @@ export const contractEvent = Object.freeze({
   adminRuledForUser: "ADMIN_RULED_FOR_USER",
   adminRuledForMember: "ADMIN_RULED_FOR_MEMBER",
   adminRuledInconclusive: "ADMIN_RULED_INCONCLUSIVE",
+  returnForRefundApproved: "RETURN_FOR_REFUND_APPROVED",
+  returnForRefundDelivered: "RETURN_FOR_REFUND_DELIVERED",
+  returnForRefundCompleted: "RETURN_FOR_REFUND_COMPLETED",
+  chargebackOpened: "CHARGEBACK_OPENED",
+  chargebackClosed: "CHARGEBACK_CLOSED",
   returnShipmentChargedToMember: "RETURN_SHIPMENT_CHARGED_TO_MEMBER",
   payoutWithheldForDebt: "PAYOUT_WITHHELD_FOR_DEBT",
   debtWrittenOff: "DEBT_WRITTEN_OFF",
@@ -109,6 +115,13 @@ export const statusToKey = Object.freeze(
 // slice cap in the service, not a constant).
 export const UNBOXING_MIN_PHOTOS = 3;
 
+// High-value photo gate ($300+): requires sizeTag (and boxLabel when boxIncluded)
+export const HIGH_VALUE_PHOTO_THRESHOLD = 300;
+
+// Public-safe suspension reason shown to banned accounts (never internal admin memos)
+export const PUBLIC_SUSPENSION_REASON =
+  "Your account was suspended following a Sneaker Society dispute review.";
+
 // ─── Platform Fee Configuration ──────────────────────────────
 export const platformFee = Object.freeze({
   rate: 0.15, // 15%
@@ -137,9 +150,12 @@ export const contractErrors = Object.freeze({
   INVALID_TRANSITION: "INVALID_TRANSITION",
   BAD_TRANSITION: "BAD_TRANSITION",
   UNBOXING_PHOTOS_REQUIRED: "UNBOXING_PHOTOS_REQUIRED",
+  HIGH_VALUE_PHOTOS_REQUIRED: "HIGH_VALUE_PHOTOS_REQUIRED",
+  MEMBER_DEBT_CAP_EXCEEDED: "MEMBER_DEBT_CAP_EXCEEDED",
   CANCEL_NOT_ALLOWED: "CANCEL_NOT_ALLOWED",
   ALREADY_CANCELED: "ALREADY_CANCELED",
   DISPUTE_NOT_OPEN: "DISPUTE_NOT_OPEN",
+  RETURN_NOT_AWAITING: "RETURN_NOT_AWAITING",
   RESUME_STATUS_UNKNOWN: "RESUME_STATUS_UNKNOWN",
   INVALID_SPLIT_AMOUNT: "INVALID_SPLIT_AMOUNT",
   INVALID_PAYOUT_AMOUNT: "INVALID_PAYOUT_AMOUNT",
