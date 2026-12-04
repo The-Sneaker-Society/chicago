@@ -20,14 +20,17 @@ const transition = async (contract, toStatus, event) => {
   ) {
     return; // idempotent — duplicate deliveries, canceled and completed contracts are no-ops
   }
-  if (contract.status === contractStatus.underManualReview) {
-    // The contract is frozen for an admin ruling: carrier scans must never
-    // overwrite the UNDER_MANUAL_REVIEW status. Record the scan for the audit
+  if (
+    contract.status === contractStatus.underManualReview ||
+    contract.status === contractStatus.awaitingReturnForRefund
+  ) {
+    // The contract is frozen for an admin ruling / return-for-refund: carrier scans must never
+    // overwrite the frozen status. Record the scan for the audit
     // trail only (once per event, so redeliveries don't spam the timeline).
     const timeline = contract.timeline || [];
     const last = timeline[timeline.length - 1];
     console.log(
-      `[SHIPPING_HOOK] ${event} scan on ${contract.orderRef || contract._id} ignored for status (UNDER_MANUAL_REVIEW)`
+      `[SHIPPING_HOOK] ${event} scan on ${contract.orderRef || contract._id} ignored for status (${contract.status})`
     );
     if (!last || last.event !== event) {
       await contractRepository.updateById(contract._id, {
@@ -35,14 +38,17 @@ const transition = async (contract, toStatus, event) => {
           timeline: {
             event,
             date: new Date(),
-            reason: "Carrier scan recorded while under manual review",
+            reason:
+              contract.status === contractStatus.awaitingReturnForRefund
+                ? "Carrier scan recorded while awaiting return for refund"
+                : "Carrier scan recorded while under manual review",
           },
         },
       });
     }
     return;
   }
-  await contractRepository.updateById(contract._id, {
+  await contractRepository.updateIfStatus(contract._id, contract.status, {
     status: toStatus,
     $push: { timeline: { event, date: new Date() } },
   });
@@ -70,6 +76,34 @@ const applyTrackUpdate = async (contract, leg, rawStatus) => {
       // terminal/frozen queue), and payoutEligibleAt is only ever set when
       // absent so retries can never reset the 72h clock.
       if (contract.status === contractStatus.completed) {
+        return;
+      }
+      if (contract.status === contractStatus.awaitingReturnForRefund) {
+        // Return-for-refund delivery: mark returnDeliveredAt and log once.
+        // Never auto-change status or trigger Stripe from the webhook.
+        const alreadyRecorded =
+          Boolean(contract.pendingResolution?.returnDeliveredAt) ||
+          (contract.timeline || []).some(
+            (t) => t.event === contractEvent.returnForRefundDelivered
+          );
+        if (alreadyRecorded) {
+          return;
+        }
+        const now = new Date();
+        await contractRepository.updateIfStatus(
+          contract._id,
+          contractStatus.awaitingReturnForRefund,
+          {
+            "pendingResolution.returnDeliveredAt": now,
+            $push: {
+              timeline: {
+                event: contractEvent.returnForRefundDelivered,
+                date: now,
+                reason: "Return shipment delivered — ready to complete refund",
+              },
+            },
+          }
+        );
         return;
       }
       if (contract.status === contractStatus.underManualReview) {
@@ -109,7 +143,7 @@ const applyTrackUpdate = async (contract, leg, rawStatus) => {
       if (!contract.payoutEligibleAt) {
         update.payoutEligibleAt = new Date(Date.now() + 72 * 60 * 60 * 1000);
       }
-      await contractRepository.updateById(contract._id, update);
+      await contractRepository.updateIfStatus(contract._id, contract.status, update);
     }
   }
 };

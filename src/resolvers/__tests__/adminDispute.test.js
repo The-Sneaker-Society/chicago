@@ -1,6 +1,9 @@
 import contractResolvers from "../contracts.js";
 import { contractService } from "../../contracts/contract.service.js";
-import { ForbiddenError } from "apollo-server-core";
+import { contractErrors } from "../../contracts/contract.constants.js";
+import { ForbiddenError, UserInputError } from "apollo-server-core";
+import contractTypeDefs from "../../models/schema/types/contract.js";
+import { parse } from "graphql";
 
 jest.mock("../../contracts/contract.service.js");
 
@@ -230,6 +233,156 @@ describe("Admin Dispute Dashboard & P&L (Feature 11)", () => {
       expect(contractResolvers.Contract.pnl(mockContract, null, unauthCtx)).toBeNull();
       expect(contractResolvers.Contract.pnl(mockContract, null, undefined)).toBeNull();
       expect(contractService.computeContractPnL).not.toHaveBeenCalled();
+    });
+
+    test("Contract.pendingResolution is admin-only and formats ISO dates", () => {
+      const pr = {
+        refundCents: 10000,
+        payoutCents: 0,
+        banUser: false,
+        banMember: true,
+        reason: "Admin secret",
+        approvedBy: "admin:1",
+        approvedAt: new Date("2026-10-10T00:00:00.000Z"),
+        returnDeliveredAt: new Date("2026-10-12T00:00:00.000Z"),
+      };
+      const parent = { pendingResolution: pr };
+      expect(contractResolvers.Contract.pendingResolution(parent, null, adminCtx)).toEqual({
+        ...pr,
+        approvedAt: "2026-10-10T00:00:00.000Z",
+        returnDeliveredAt: "2026-10-12T00:00:00.000Z",
+      });
+      expect(contractResolvers.Contract.pendingResolution(parent, null, memberCtx)).toBeNull();
+      expect(contractResolvers.Contract.pendingResolution(parent, null, clientCtx)).toBeNull();
+    });
+  });
+
+  describe("Phase 2 Dispute Hardening Resolvers", () => {
+    const bannedClientCtx = {
+      role: "client",
+      userId: "banned_clerk",
+      isBanned: true,
+      dbUser: { _id: "cli_banned", isActive: false },
+    };
+
+    test("GraphQL SDL contractTypeDefs parses cleanly", () => {
+      expect(contractTypeDefs).toBeDefined();
+      expect(contractTypeDefs.kind).toBe("Document");
+      const raw = contractTypeDefs.loc?.source?.body;
+      expect(() => parse(raw)).not.toThrow();
+    });
+
+    test("approveReturnForRefund and completeReturnForRefund require admin", async () => {
+      contractService.approveReturnForRefund.mockResolvedValue(true);
+      await expect(
+        contractResolvers.Mutation.approveReturnForRefund(
+          null,
+          { contractId: "c1", refundCents: 5000, payoutCents: 1000, banMember: true, reason: "Return" },
+          adminCtx
+        )
+      ).resolves.toBe(true);
+      expect(contractService.approveReturnForRefund).toHaveBeenCalledWith("c1", {
+        refundCents: 5000,
+        payoutCents: 1000,
+        banUser: undefined,
+        banMember: true,
+        reason: "Return",
+        adminActor: "admin:admin_clerk_123",
+      });
+      await expect(
+        contractResolvers.Mutation.approveReturnForRefund(null, { contractId: "c1", refundCents: 5000 }, memberCtx)
+      ).rejects.toThrow(ForbiddenError);
+
+      contractService.completeReturnForRefund.mockResolvedValue(true);
+      await expect(
+        contractResolvers.Mutation.completeReturnForRefund(null, { contractId: "c1" }, adminCtx)
+      ).resolves.toBe(true);
+      await expect(
+        contractResolvers.Mutation.completeReturnForRefund(null, { contractId: "c1" }, clientCtx)
+      ).rejects.toThrow(ForbiddenError);
+    });
+
+    test("memberDebtStatus and setMemberDebtCapOverride require admin", async () => {
+      contractService.getMemberDebtStatus.mockResolvedValue({
+        outstandingCents: 2000,
+        capCents: 5000,
+        capOverrideCents: null,
+        isOverCap: false,
+      });
+      await expect(
+        contractResolvers.Query.memberDebtStatus(null, { memberId: "m1" }, adminCtx)
+      ).resolves.toEqual({
+        outstandingCents: 2000,
+        capCents: 5000,
+        capOverrideCents: null,
+        isOverCap: false,
+      });
+      await expect(
+        contractResolvers.Query.memberDebtStatus(null, { memberId: "m1" }, memberCtx)
+      ).rejects.toThrow(ForbiddenError);
+
+      contractService.setMemberDebtCapOverride.mockResolvedValue(true);
+      await expect(
+        contractResolvers.Mutation.setMemberDebtCapOverride(
+          null,
+          { memberId: "m1", capCents: 15000 },
+          adminCtx
+        )
+      ).resolves.toBe(true);
+      await expect(
+        contractResolvers.Mutation.setMemberDebtCapOverride(
+          null,
+          { memberId: "m1", capCents: 15000 },
+          clientCtx
+        )
+      ).rejects.toThrow(ForbiddenError);
+    });
+
+    test("myAccountStatus and myDisputeView allow banned users via requireAuthAllowBanned and reject unauthenticated", async () => {
+      contractService.getMyAccountStatus.mockResolvedValue({
+        isBanned: true,
+        role: "client",
+        suspendedAt: "2026-11-01T00:00:00.000Z",
+        banReason: "Suspended",
+        disputes: [],
+      });
+      const acct = await contractResolvers.Query.myAccountStatus(null, {}, bannedClientCtx);
+      expect(acct.isBanned).toBe(true);
+      await expect(
+        contractResolvers.Query.myAccountStatus(null, {}, unauthCtx)
+      ).rejects.toThrow(ForbiddenError);
+
+      contractService.getMyDisputeView.mockResolvedValue({
+        id: "c1",
+        orderRef: "SS-1",
+        status: "UNDER_MANUAL_REVIEW",
+        timeline: [],
+      });
+      const view = await contractResolvers.Query.myDisputeView(
+        null,
+        { orderRef: "SS-1" },
+        bannedClientCtx
+      );
+      expect(view.orderRef).toBe("SS-1");
+      await expect(
+        contractResolvers.Query.myDisputeView(null, { orderRef: "SS-1" }, unauthCtx)
+      ).rejects.toThrow(ForbiddenError);
+    });
+
+    test("createContract maps HIGH_VALUE_PHOTOS_REQUIRED and MEMBER_DEBT_CAP_EXCEEDED to UserInputError", async () => {
+      contractService.createContract.mockRejectedValueOnce(
+        new Error(contractErrors.HIGH_VALUE_PHOTOS_REQUIRED)
+      );
+      await expect(
+        contractResolvers.Mutation.createContract(null, { data: {} }, clientCtx)
+      ).rejects.toThrow(UserInputError);
+
+      contractService.createContract.mockRejectedValueOnce(
+        new Error(contractErrors.MEMBER_DEBT_CAP_EXCEEDED)
+      );
+      await expect(
+        contractResolvers.Mutation.createContract(null, { data: {} }, clientCtx)
+      ).rejects.toThrow(UserInputError);
     });
   });
 });

@@ -12,7 +12,7 @@ dotenv.config({ path: "config.env" });
 
 const PLATFORM_FEE_CENTS = 1200; // $12 platform fee per contract — fallback only, see handleContractPayment
 
-const allowedEvents = [
+export const allowedEvents = [
   "checkout.session.completed",
   "checkout.session.expired",
   "customer.subscription.created",
@@ -34,6 +34,8 @@ const allowedEvents = [
   "payment_intent.succeeded",
   "payment_intent.payment_failed",
   "payment_intent.canceled",
+  "charge.dispute.created",
+  "charge.dispute.closed",
 ];
 
 export async function handleStripeWebhook(request, response, next) {
@@ -95,8 +97,155 @@ async function expireProposal(checkoutSessionId) {
   }
 }
 
+const escapeRegExp = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+async function handleChargeDisputeCreated(dispute) {
+  const paymentIntentId =
+    typeof dispute?.payment_intent === "string"
+      ? dispute.payment_intent
+      : dispute?.payment_intent?.id;
+  if (!paymentIntentId) {
+    return;
+  }
+
+  const contract = await ContractModel.findOne({
+    stripePaymentIntentId: paymentIntentId,
+  });
+  if (!contract) {
+    console.log(
+      `[STRIPE HOOK] charge.dispute.created ${dispute.id}: no contract for payment_intent ${paymentIntentId}`
+    );
+    return;
+  }
+
+  const alreadyRecorded = (contract.timeline || []).some(
+    (t) =>
+      t.event === contractEvent.chargebackOpened &&
+      t.reason?.includes(dispute.id)
+  );
+  if (alreadyRecorded) {
+    return;
+  }
+
+  // Terminal or already-frozen statuses must never be reopened or lose their
+  // existing preDispute snapshot; in particular COMPLETED contracts stay
+  // COMPLETED so they can never be dismissed or double-paid later.
+  const frozenOrTerminal = new Set([
+    contractStatus.underManualReview,
+    contractStatus.awaitingReturnForRefund,
+    contractStatus.canceled,
+    contractStatus.completed,
+  ]);
+
+  const update = {
+    $push: {
+      timeline: {
+        event: contractEvent.chargebackOpened,
+        date: new Date(),
+        actor: "stripe",
+        reason: `Stripe chargeback ${dispute.id} (${dispute.reason || "dispute"}) for $${((dispute.amount || 0) / 100).toFixed(2)}`,
+      },
+    },
+  };
+
+  if (
+    contract.payoutStatus !== payoutStatus.paid &&
+    contract.payoutStatus !== payoutStatus.canceled
+  ) {
+    update.payoutStatus = payoutStatus.frozen;
+  }
+
+  if (!frozenOrTerminal.has(contract.status)) {
+    update.status = contractStatus.underManualReview;
+    update.preDisputeStatus = contract.status;
+    update.preDisputePayoutStatus = contract.payoutStatus || payoutStatus.pending;
+  }
+
+  await ContractModel.findOneAndUpdate(
+    {
+      _id: contract._id,
+      status: contract.status,
+      timeline: {
+        $not: {
+          $elemMatch: {
+            event: contractEvent.chargebackOpened,
+            reason: { $regex: escapeRegExp(dispute.id) },
+          },
+        },
+      },
+    },
+    update
+  );
+}
+
+async function handleChargeDisputeClosed(dispute) {
+  const paymentIntentId =
+    typeof dispute?.payment_intent === "string"
+      ? dispute.payment_intent
+      : dispute?.payment_intent?.id;
+  if (!paymentIntentId) {
+    return;
+  }
+
+  const contract = await ContractModel.findOne({
+    stripePaymentIntentId: paymentIntentId,
+  });
+  if (!contract) {
+    console.log(
+      `[STRIPE HOOK] charge.dispute.closed ${dispute.id}: no contract for payment_intent ${paymentIntentId}`
+    );
+    return;
+  }
+
+  const alreadyRecorded = (contract.timeline || []).some(
+    (t) =>
+      t.event === contractEvent.chargebackClosed &&
+      t.reason?.includes(dispute.id)
+  );
+  if (alreadyRecorded) {
+    return;
+  }
+
+  await ContractModel.findOneAndUpdate(
+    {
+      _id: contract._id,
+      timeline: {
+        $not: {
+          $elemMatch: {
+            event: contractEvent.chargebackClosed,
+            reason: { $regex: escapeRegExp(dispute.id) },
+          },
+        },
+      },
+    },
+    {
+      $push: {
+        timeline: {
+          event: contractEvent.chargebackClosed,
+          date: new Date(),
+          actor: "stripe",
+          reason: `Stripe chargeback ${dispute.id} closed (${dispute.status})`,
+        },
+      },
+    }
+  );
+}
+
 async function handleStripeEvent(event) {
   try {
+    // --- Chargeback / Dispute branch ---
+    // Handle before customerId extraction so charge.dispute.* events never
+    // fall into subscription KV sync or fail on missing customerId.
+    if (event.type === "charge.dispute.created") {
+      await handleChargeDisputeCreated(event.data.object);
+      return;
+    }
+
+    if (event.type === "charge.dispute.closed") {
+      await handleChargeDisputeClosed(event.data.object);
+      return;
+    }
+
     // --- Contract payment branch ---
     // A checkout session with a contractId in metadata is a one-time contract
     // payment — not a subscription event. Handle it separately before any

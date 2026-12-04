@@ -27,10 +27,11 @@ describe("platformFee", () => {
       expect(fee(amt)).toBeGreaterThan(stripeFee(amt));
     });
   });
-  it("preserves 13 statuses + statusToKey", () => {
-    expect(Object.keys(contractStatus).length).toBe(13);
+  it("preserves 14 statuses + statusToKey", () => {
+    expect(Object.keys(contractStatus).length).toBe(14);
     expect(statusToKey["PENDING_REVIEW"]).toBe("pendingReview");
     expect(statusToKey["COMPLETED"]).toBe("completed");
     expect(statusToKey["READY_FOR_RETURN"]).toBe("readyForReturn");
+    expect(statusToKey["AWAITING_RETURN_FOR_REFUND"]).toBe("awaitingReturnForRefund");
   });
 });

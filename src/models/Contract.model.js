@@ -1,6 +1,20 @@
 import mongoose from "mongoose";
 import { contractStatus, payoutStatus } from "../contracts/contract.constants.js";
 
+const PendingResolutionSchema = new mongoose.Schema(
+  {
+    refundCents: { type: Number },
+    payoutCents: { type: Number },
+    banUser: { type: Boolean },
+    banMember: { type: Boolean },
+    reason: { type: String },
+    approvedBy: { type: String },
+    approvedAt: { type: Date },
+    returnDeliveredAt: { type: Date },
+  },
+  { _id: false }
+);
+
 const ContractSchema = new mongoose.Schema(
   {
     clientId: {
@@ -42,6 +56,8 @@ const ContractSchema = new mongoose.Schema(
         inside: [{ url: { type: String }, note: { type: String }, key: { type: String }, }],
         tongue: [{ url: { type: String }, note: { type: String }, key: { type: String }, }],
         box: [{ url: { type: String }, note: { type: String }, key: { type: String }, }],
+        sizeTag: [{ url: { type: String }, note: { type: String }, key: { type: String }, }],
+        boxLabel: [{ url: { type: String }, note: { type: String }, key: { type: String }, }],
         other: [{ url: { type: String }, note: { type: String }, key: { type: String }, }],
       },
     },
@@ -123,6 +139,7 @@ const ContractSchema = new mongoose.Schema(
     preDisputeStatus: { type: String, default: null },
     preDisputePayoutStatus: { type: String, default: null },
     disputeResolutionInProgress: { type: Boolean, default: false },
+    pendingResolution: { type: PendingResolutionSchema, default: null },
     timeline: [
       {
         event: { type: String },

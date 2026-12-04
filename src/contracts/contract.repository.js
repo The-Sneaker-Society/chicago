@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import ContractModel from "../models/Contract.model";
+import { contractStatus } from "./contract.constants.js";
 
 // Aggregation pipelines do NOT cast query values, so string ids must be
 // converted explicitly or `$in` silently matches nothing.
@@ -52,6 +53,13 @@ export const contractRepository = {
 
   async findByClient(clientId) {
     return await ContractModel.find({ clientId });
+  },
+
+  async findForParty(partyDbId) {
+    if (!partyDbId) return [];
+    return await ContractModel.find({
+      $or: [{ clientId: partyDbId }, { memberId: partyDbId }],
+    });
   },
 
   async create(data) {
@@ -170,7 +178,14 @@ export const contractRepository = {
    * consumed by the #11 adjudication UI). Frozen payouts only — no rules.
    */
   async findFlagged() {
-    return await ContractModel.find({ status: "UNDER_MANUAL_REVIEW" });
+    return await ContractModel.find({
+      status: {
+        $in: [
+          contractStatus.underManualReview,
+          contractStatus.awaitingReturnForRefund,
+        ],
+      },
+    });
   },
 
   // Prior-dispute counts per party (contracts with a DISPUTE_OPENED timeline
