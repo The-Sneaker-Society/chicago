@@ -36,6 +36,54 @@ const contractTypeDefs = gql`
     awaitingReturnForRefund: String!
   }
 
+  enum ChangeOrderType {
+    SCOPE_EXPANSION
+    UPSELL
+  }
+
+  enum ChangeOrderStatus {
+    PENDING
+    PAID
+    DECLINED
+    EXPIRED
+    CANCELED
+    REFUNDED
+  }
+
+  type ChangeOrder {
+    id: ID!
+    type: ChangeOrderType!
+    title: String!
+    description: String
+    evidencePhotos: [String!]!
+    amount: Float!
+    platformFee: Float
+    payoutAmount: Float
+    taxFee: Float
+    capturedCents: Int
+    refundedCents: Int
+    status: ChangeOrderStatus!
+    checkoutUrl: String
+    stripeCheckoutSessionId: String
+    stripePaymentIntentId: String
+    stripeRefundIds: [String!]!
+    messageId: ID
+    proposedBy: ID
+    proposedAt: String
+    expiresAt: String
+    respondedAt: String
+    declineReason: String
+  }
+
+  input ProposeChangeOrderInput {
+    contractId: ID!
+    type: ChangeOrderType!
+    title: String!
+    description: String
+    amount: Float!
+    evidencePhotos: [String!]
+  }
+
   type SelectedServiceMenuItem {
     id: String
     name: String
@@ -95,6 +143,10 @@ const contractTypeDefs = gql`
     preDisputePayoutStatus: String
     pendingResolution: PendingResolution
     selectedServiceMenuItem: SelectedServiceMenuItem
+    changeOrders: [ChangeOrder!]
+    supplementalServiceTotal: Float
+    baseCapturedCents: Int
+    baseRefundedCents: Int
     pnl: ContractPnL
     createdAt: String
     updatedAt: String
@@ -384,6 +436,10 @@ const contractTypeDefs = gql`
     contract: Contract!
     chatMessages: [Message!]!
     pnl: ContractPnL!
+    changeOrders: [ChangeOrder!]
+    supplementalServiceTotal: Float
+    baseCapturedCents: Int
+    baseRefundedCents: Int
   }
 
   type AdminContractsMetrics {
@@ -496,6 +552,9 @@ const contractTypeDefs = gql`
     approveReturnForRefund(contractId: ID!, refundCents: Int!, payoutCents: Int, banUser: Boolean, banMember: Boolean, reason: String): Boolean!
     completeReturnForRefund(contractId: ID!): Boolean!
     setMemberDebtCapOverride(memberId: ID!, capCents: Int): Boolean!
+    proposeChangeOrder(input: ProposeChangeOrderInput!): ChangeOrder!
+    declineChangeOrder(contractId: ID!, changeOrderId: ID!, reason: String): Boolean!
+    cancelChangeOrder(contractId: ID!, changeOrderId: ID!): Boolean!
   }
 `;
 

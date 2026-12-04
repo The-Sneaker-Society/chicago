@@ -4,7 +4,15 @@ import { stripe } from "./config";
 import ContractModel from "../models/Contract.model";
 import MessageModel from "../models/Messages.Model";
 import pubsub from "../pubsub";
-import { contractStatus, contractEvent, payoutStatus } from "../contracts/contract.constants.js";
+import {
+  contractStatus,
+  contractEvent,
+  payoutStatus,
+  platformFee as platformFeeConfig,
+  changeOrderStatus,
+  CHANGE_ORDER_ELIGIBLE_STATUSES,
+} from "../contracts/contract.constants.js";
+import { refundContractPayment } from "./stripe.service";
 import { shippingService } from "../shipping/shipping.service.js";
 import { shippingRepository } from "../shipping/shipping.repository.js";
 
@@ -77,7 +85,10 @@ export async function handleStripeWebhook(request, response, next) {
 
 async function expireProposal(checkoutSessionId) {
   const msg = await MessageModel.findOneAndUpdate(
-    { "metadata.checkoutSessionId": checkoutSessionId },
+    {
+      "metadata.checkoutSessionId": checkoutSessionId,
+      "metadata.status": "pending",
+    },
     { "metadata.status": "expired" },
     { new: true },
   );
@@ -109,7 +120,10 @@ async function handleChargeDisputeCreated(dispute) {
   }
 
   const contract = await ContractModel.findOne({
-    stripePaymentIntentId: paymentIntentId,
+    $or: [
+      { stripePaymentIntentId: paymentIntentId },
+      { "changeOrders.stripePaymentIntentId": paymentIntentId },
+    ],
   });
   if (!contract) {
     console.log(
@@ -188,7 +202,10 @@ async function handleChargeDisputeClosed(dispute) {
   }
 
   const contract = await ContractModel.findOne({
-    stripePaymentIntentId: paymentIntentId,
+    $or: [
+      { stripePaymentIntentId: paymentIntentId },
+      { "changeOrders.stripePaymentIntentId": paymentIntentId },
+    ],
   });
   if (!contract) {
     console.log(
@@ -247,11 +264,16 @@ async function handleStripeEvent(event) {
     }
 
     // --- Contract payment branch ---
-    // A checkout session with a contractId in metadata is a one-time contract
-    // payment — not a subscription event. Handle it separately before any
-    // customerId-based subscription sync.
+    // A checkout session with a changeOrderId or contractId in metadata is a
+    // one-time contract/supplemental payment — not a subscription event.
+    // Branch on changeOrderId BEFORE handleContractPayment so supplemental
+    // checkouts never overwrite base contract status or trigger label creation.
     if (event.type === "checkout.session.completed") {
       const session = event.data.object;
+      if (session.metadata?.changeOrderId) {
+        await handleChangeOrderPayment(session);
+        return;
+      }
       if (session.metadata?.contractId) {
         await handleContractPayment(session);
         return;
@@ -260,6 +282,42 @@ async function handleStripeEvent(event) {
 
     if (event.type === "checkout.session.expired") {
       const session = event.data.object;
+      if (session.metadata?.changeOrderId) {
+        const { contractId, changeOrderId } = session.metadata;
+        const now = new Date();
+        const expiredContract = contractId
+          ? await ContractModel.findOneAndUpdate(
+              {
+                _id: contractId,
+                changeOrders: {
+                  $elemMatch: {
+                    _id: changeOrderId,
+                    status: changeOrderStatus.pending,
+                  },
+                },
+              },
+              {
+                $set: {
+                  "changeOrders.$.status": changeOrderStatus.expired,
+                  "changeOrders.$.respondedAt": now,
+                },
+                $push: {
+                  timeline: {
+                    event: contractEvent.changeOrderExpired,
+                    date: now,
+                    actor: "stripe",
+                    reason: `Change order ${changeOrderId} checkout session expired`,
+                  },
+                },
+              },
+              { new: true }
+            )
+          : null;
+        if (session.id && (!contractId || expiredContract)) {
+          await expireProposal(session.id);
+        }
+        return;
+      }
       if (session.id) await expireProposal(session.id);
     }
 
@@ -359,6 +417,7 @@ async function handleContractPayment(session) {
     payoutAmount,
     platformFee,
     taxFee,
+    baseCapturedCents: session.amount_total,
     $push: { timeline: { event: contractEvent.paymentCompleted, date: new Date() } },
   });
 
@@ -387,6 +446,184 @@ async function handleContractPayment(session) {
   console.log(`[STRIPE HOOK] Contract ${contractId} payment received. Payout pending: $${payoutAmount}`);
 
   await ensureLabels(contractId);
+}
+
+// Handles a completed Stripe Checkout session for a supplemental change order.
+// Atomically transitions PENDING -> PAID and increments contract rollups
+// (`supplementalServiceTotal`, `platformFee`, `payoutAmount`, `taxFee`) ONLY
+// while the contract is still in custody statuses (ARRIVED_AT_MEMBER /
+// WORK_IN_PROGRESS) and the change order is still PENDING.
+// Late payments (after cancel/decline/expire or after contract left custody)
+// are automatically refunded via Stripe.
+export async function handleChangeOrderPayment(session) {
+  const { contractId, changeOrderId, platformFeeCents } = session.metadata || {};
+  const paymentIntentId =
+    typeof session.payment_intent === "string"
+      ? session.payment_intent
+      : session.payment_intent?.id;
+
+  if (!contractId || !changeOrderId) {
+    return;
+  }
+
+  const contract = await ContractModel.findById(contractId);
+  if (!contract) {
+    console.warn(
+      `[STRIPE HOOK] ChangeOrder ${changeOrderId}: contract ${contractId} not found`
+    );
+    return;
+  }
+
+  const existingCo = (contract.changeOrders || []).find(
+    (c) => String(c._id || c.id) === String(changeOrderId)
+  );
+
+  // Idempotent retry: same PI already settled as PAID (or later REFUNDED)
+  if (
+    (existingCo?.status === changeOrderStatus.paid ||
+      existingCo?.status === changeOrderStatus.refunded) &&
+    existingCo?.stripePaymentIntentId === paymentIntentId
+  ) {
+    console.log(
+      `[STRIPE HOOK] ChangeOrder ${changeOrderId} on contract ${contractId} already processed.`
+    );
+    return;
+  }
+
+  const taxCents = session.total_details?.amount_tax || 0;
+  const taxFeeDollars = taxCents / 100;
+  const serviceCents =
+    existingCo && Number.isFinite(Number(existingCo.amount))
+      ? Math.round(Number(existingCo.amount) * 100)
+      : Math.max(0, (session.amount_total || 0) - taxCents);
+  const capturedCents =
+    session.amount_total != null ? session.amount_total : serviceCents + taxCents;
+  const serviceDollars = serviceCents / 100;
+  const parsedFeeCents = parseInt(platformFeeCents, 10);
+  const feeCents = Number.isFinite(parsedFeeCents)
+    ? parsedFeeCents
+    : Math.round(serviceCents * platformFeeConfig.rate);
+  const platformFeeDollars = feeCents / 100;
+  const payoutAmountDollars = (serviceCents - feeCents) / 100;
+
+  const now = new Date();
+  const updated = await ContractModel.findOneAndUpdate(
+    {
+      _id: contractId,
+      status: { $in: CHANGE_ORDER_ELIGIBLE_STATUSES },
+      changeOrders: {
+        $elemMatch: {
+          _id: changeOrderId,
+          status: changeOrderStatus.pending,
+        },
+      },
+    },
+    {
+      $set: {
+        "changeOrders.$.status": changeOrderStatus.paid,
+        "changeOrders.$.stripePaymentIntentId": paymentIntentId,
+        "changeOrders.$.taxFee": taxFeeDollars,
+        "changeOrders.$.capturedCents": capturedCents,
+        "changeOrders.$.respondedAt": now,
+      },
+      $inc: {
+        supplementalServiceTotal: serviceDollars,
+        platformFee: platformFeeDollars,
+        payoutAmount: payoutAmountDollars,
+        taxFee: taxFeeDollars,
+      },
+      $push: {
+        timeline: {
+          event: contractEvent.changeOrderPaid,
+          date: now,
+          actor: "client",
+          reason: `Change order paid: ${existingCo?.title || changeOrderId} ($${serviceDollars.toFixed(2)})`,
+        },
+      },
+    },
+    { new: true }
+  );
+
+  if (!updated) {
+    // Re-read to distinguish a concurrent PAID/REFUNDED webhook from a genuine late payment
+    const freshContract = await ContractModel.findById(contractId);
+    const freshCo = (freshContract?.changeOrders || []).find(
+      (c) => String(c._id || c.id) === String(changeOrderId)
+    );
+    if (
+      (freshCo?.status === changeOrderStatus.paid ||
+        freshCo?.status === changeOrderStatus.refunded) &&
+      (!paymentIntentId || freshCo?.stripePaymentIntentId === paymentIntentId)
+    ) {
+      return;
+    }
+
+    if (paymentIntentId) {
+      await refundContractPayment({
+        paymentIntentId,
+        reason: "requested_by_customer",
+        contractId,
+        idempotencyKey: `late_co_refund_${changeOrderId}_${paymentIntentId}`,
+        metadata: {
+          reason: "late_change_order_payment",
+          changeOrderId: String(changeOrderId),
+        },
+      });
+
+      const alreadyLogged = (freshContract?.timeline || contract.timeline || []).some(
+        (t) =>
+          t.event === contractEvent.changeOrderLatePaymentRefunded &&
+          t.reason?.includes(String(paymentIntentId))
+      );
+      if (!alreadyLogged) {
+        await ContractModel.findOneAndUpdate(
+          {
+            _id: contractId,
+            timeline: {
+              $not: {
+                $elemMatch: {
+                  event: contractEvent.changeOrderLatePaymentRefunded,
+                  reason: { $regex: escapeRegExp(paymentIntentId) },
+                },
+              },
+            },
+          },
+          {
+            $push: {
+              timeline: {
+                event: contractEvent.changeOrderLatePaymentRefunded,
+                date: new Date(),
+                actor: "stripe",
+                reason: `Auto-refunded late payment ${paymentIntentId} for change order ${changeOrderId}`,
+              },
+            },
+          }
+        );
+      }
+    }
+    return;
+  }
+
+  const updatedMessage = await MessageModel.findOneAndUpdate(
+    { "metadata.checkoutSessionId": session.id },
+    { "metadata.status": "paid" },
+    { new: true }
+  );
+
+  if (updatedMessage) {
+    pubsub.publish(`MESSAGE_UPDATED ${updatedMessage.chatId}`, {
+      messageUpdated: {
+        id: updatedMessage._id,
+        chatId: updatedMessage.chatId,
+        senderId: updatedMessage.senderId,
+        content: updatedMessage.content,
+        senderType: updatedMessage.senderType,
+        type: updatedMessage.type,
+        metadata: updatedMessage.metadata,
+        createdAt: updatedMessage.createdAt,
+      },
+    });
+  }
 }
 
 // The member earns service minus the platform fee ONLY. Shipping,

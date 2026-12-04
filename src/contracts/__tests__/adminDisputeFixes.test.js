@@ -109,7 +109,7 @@ describe("resolveDisputeForUser", () => {
       reason: "requested_by_customer",
       metadata: { disputeOutcome: "dispute_resolved_customer", adminReason: "Shoes ruined" },
       contractId: "c1",
-      idempotencyKey: "dispute_refund_user_c1",
+      idempotencyKey: "dispute_refund_user_c1_base_pi_1",
     });
   });
 
@@ -390,7 +390,7 @@ describe("resolveDisputeInconclusive", () => {
       reason: "requested_by_customer",
       metadata: { disputeOutcome: "dispute_inconclusive", adminReason: "Split the difference" },
       contractId: "c1",
-      idempotencyKey: "dispute_refund_split_c1_4000",
+      idempotencyKey: "dispute_refund_split_c1_4000_base_pi_1",
     });
     expect(stripeService.releasePayoutToMember).toHaveBeenCalledWith("acct_1", 6000, "c1");
   });

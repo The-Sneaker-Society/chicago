@@ -1,6 +1,6 @@
 import mongoose from "mongoose";
 import ContractModel from "../models/Contract.model";
-import { contractStatus } from "./contract.constants.js";
+import { contractStatus, changeOrderStatus } from "./contract.constants.js";
 
 // Aggregation pipelines do NOT cast query values, so string ids must be
 // converted explicitly or `$in` silently matches nothing.
@@ -138,7 +138,14 @@ export const contractRepository = {
           total: { $sum: "$payoutAmount" },
           count: { $sum: 1 },
           totalFees: { $sum: "$platformFee" },
-          totalGross: { $sum: "$proposedPrice" },
+          totalGross: {
+            $sum: {
+              $add: [
+                { $ifNull: ["$price", { $ifNull: ["$proposedPrice", 0] }] },
+                { $ifNull: ["$supplementalServiceTotal", 0] },
+              ],
+            },
+          },
         },
       },
     ]);
@@ -222,5 +229,106 @@ export const contractRepository = {
       payoutStatus: "pending",
       payoutEligibleAt: { $lte: now },
     });
+  },
+
+  /**
+   * Atomically pushes a PENDING change order onto `contract.changeOrders`
+   * ONLY while the contract is in an eligible custody status and has no
+   * existing PENDING change order. Returns null if the guard fails.
+   */
+  async pushPendingChangeOrder(contractId, eligibleStatuses, changeOrderDoc, timelineEntry) {
+    return await ContractModel.findOneAndUpdate(
+      {
+        _id: contractId,
+        status: { $in: eligibleStatuses },
+        changeOrders: {
+          $not: { $elemMatch: { status: changeOrderStatus.pending } },
+        },
+      },
+      {
+        $push: {
+          changeOrders: changeOrderDoc,
+          ...(timelineEntry ? { timeline: timelineEntry } : {}),
+        },
+      },
+      { new: true }
+    );
+  },
+
+  async setChangeOrderMessageId(contractId, changeOrderId, messageId) {
+    return await ContractModel.findOneAndUpdate(
+      { _id: contractId, "changeOrders._id": changeOrderId },
+      { $set: { "changeOrders.$.messageId": messageId } },
+      { new: true }
+    );
+  },
+
+  /**
+   * Atomically transitions a specific PENDING change order to DECLINED,
+   * CANCELED, or EXPIRED, stamping respondedAt (and optional declineReason)
+   * and appending a timeline entry. Returns null if no longer PENDING.
+   */
+  async transitionPendingChangeOrder(
+    contractId,
+    changeOrderId,
+    newStatus,
+    { respondedAt = new Date(), declineReason, timelineEntry } = {}
+  ) {
+    const setFields = {
+      "changeOrders.$.status": newStatus,
+      "changeOrders.$.respondedAt": respondedAt,
+    };
+    if (declineReason !== undefined) {
+      setFields["changeOrders.$.declineReason"] = declineReason;
+    }
+    const update = { $set: setFields };
+    if (timelineEntry) {
+      update.$push = { timeline: timelineEntry };
+    }
+    return await ContractModel.findOneAndUpdate(
+      {
+        _id: contractId,
+        changeOrders: {
+          $elemMatch: {
+            _id: changeOrderId,
+            status: changeOrderStatus.pending,
+          },
+        },
+      },
+      update,
+      { new: true }
+    );
+  },
+
+  async recordBaseRefund(contractId, amountCents) {
+    if (!amountCents || amountCents <= 0) return null;
+    return await ContractModel.findByIdAndUpdate(
+      contractId,
+      { $inc: { baseRefundedCents: amountCents } },
+      { new: true }
+    );
+  },
+
+  async recordChangeOrderRefund(
+    contractId,
+    changeOrderId,
+    amountCents,
+    refundId,
+    isFullyRefunded = false
+  ) {
+    const update = {
+      $inc: { "changeOrders.$.refundedCents": amountCents },
+    };
+    if (refundId) {
+      update.$addToSet = { "changeOrders.$.stripeRefundIds": refundId };
+    }
+    if (isFullyRefunded) {
+      update.$set = { "changeOrders.$.status": changeOrderStatus.refunded };
+    }
+    return await ContractModel.findOneAndUpdate(
+      { _id: contractId, "changeOrders._id": changeOrderId },
+      update,
+      { new: true }
+    );
   },
 };

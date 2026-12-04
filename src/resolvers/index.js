@@ -51,6 +51,9 @@ module.exports = {
   Contract: {
     ...contractResolvers.Contract,
   },
+  ChangeOrder: {
+    ...contractResolvers.ChangeOrder,
+  },
   Subscription: {
     ...chatResolvers.Subscription,
   },

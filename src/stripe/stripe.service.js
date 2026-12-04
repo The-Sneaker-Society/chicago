@@ -276,6 +276,54 @@ export const getAccountStatus = async (connectAccountId) => {
   }
 };
 
+// Shared best-effort Stripe Customer prefill helper used by both base contract
+// checkout sessions and supplemental change-order checkout sessions.
+const resolveStripeCustomerForPrefill = async ({
+  customerEmail,
+  customerShipping,
+  dbUserId,
+  contractId,
+}) => {
+  if (!customerEmail || !customerShipping) return undefined;
+  try {
+    const { name, ...addr } = customerShipping;
+    const address = {
+      line1: addr.line1,
+      ...(addr.line2 ? { line2: addr.line2 } : {}),
+      city: addr.city,
+      ...(addr.state ? { state: addr.state } : {}),
+      postal_code: addr.postal_code,
+      country: addr.country || "US",
+    };
+    const meta = {
+      ...(dbUserId ? { dbUserId: String(dbUserId) } : {}),
+      ...(contractId ? { contractId: String(contractId) } : {}),
+    };
+    const existing = await stripe.customers.list({ email: customerEmail, limit: 10 });
+    const ours = (existing?.data || []).find(
+      (c) => !dbUserId || c.metadata?.dbUserId === String(dbUserId)
+    );
+    if (ours) {
+      await stripe.customers.update(ours.id, {
+        ...(name ? { name } : {}),
+        shipping: { name: name || customerEmail, address },
+        metadata: meta,
+      });
+      return ours.id;
+    }
+    const created = await stripe.customers.create({
+      email: customerEmail,
+      ...(name ? { name } : {}),
+      shipping: { name: name || customerEmail, address },
+      metadata: meta,
+    });
+    return created.id;
+  } catch (e) {
+    console.log(`[STRIPE_CUSTOMER_PREFILL_SKIP] ${e.message}`);
+    return undefined;
+  }
+};
+
 export const createPaymentIntent = async (
   connectAccountId,
   amount,
@@ -338,49 +386,12 @@ export const createPaymentIntent = async (
 
     // Prefill the buyer's saved address via a Stripe Customer so checkout
     // (and Stripe Tax) starts from what we have on file — still editable.
-    // Best-effort: any failure falls back to guest collection, never blocks.
-    // Dedup is by our dbUserId in customer metadata, never bare email
-    // (Stripe emails are non-unique — first-hit could hijack a stranger).
-    let stripeCustomerId;
-    if (customerEmail && customerShipping) {
-      try {
-        const { name, ...addr } = customerShipping;
-        const address = {
-          line1: addr.line1,
-          ...(addr.line2 ? { line2: addr.line2 } : {}),
-          city: addr.city,
-          ...(addr.state ? { state: addr.state } : {}),
-          postal_code: addr.postal_code,
-          country: addr.country || "US",
-        };
-        const meta = {
-          ...(dbUserId ? { dbUserId: String(dbUserId) } : {}),
-          ...(contractId ? { contractId: String(contractId) } : {}),
-        };
-        const existing = await stripe.customers.list({ email: customerEmail, limit: 10 });
-        const ours = (existing?.data || []).find(
-          (c) => !dbUserId || c.metadata?.dbUserId === String(dbUserId)
-        );
-        if (ours) {
-          stripeCustomerId = ours.id;
-          await stripe.customers.update(stripeCustomerId, {
-            ...(name ? { name } : {}),
-            shipping: { name: name || customerEmail, address },
-            metadata: meta,
-          });
-        } else {
-          const created = await stripe.customers.create({
-            email: customerEmail,
-            ...(name ? { name } : {}),
-            shipping: { name: name || customerEmail, address },
-            metadata: meta,
-          });
-          stripeCustomerId = created.id;
-        }
-      } catch (e) {
-        console.log(`[STRIPE_CUSTOMER_PREFILL_SKIP] ${e.message}`);
-      }
-    }
+    const stripeCustomerId = await resolveStripeCustomerForPrefill({
+      customerEmail,
+      customerShipping,
+      dbUserId,
+      contractId,
+    });
 
     const session = await stripe.checkout.sessions.create({
       ...(stripeCustomerId ? { customer: stripeCustomerId } : {}),
@@ -409,6 +420,82 @@ export const createPaymentIntent = async (
     return { url: session.url, id: session.id, expiresAt: new Date(session.expires_at * 1000) };
   } catch (error) {
     console.error("Error creating payment intent and checkout session:", error);
+    throw error;
+  }
+};
+
+/**
+ * Creates a single-line Stripe Checkout Session for a supplemental change order
+ * or mid-contract upsell. Charges service only ($0 shipping/insurance), enables
+ * automatic tax (`txcd_20030000`), applies the 15% platform fee, and expires in 24h.
+ */
+export const createSupplementalCheckoutSession = async ({
+  connectAccountId,
+  amount,
+  contractId,
+  changeOrderId,
+  title,
+  orderRef = null,
+  customerEmail = null,
+  customerShipping = null,
+  dbUserId = null,
+}) => {
+  try {
+    const platformFeeCents = Math.round(amount * platformFee.rate * 100);
+    const refSuffix = orderRef ? ` — ${orderRef}` : ` - ${contractId}`;
+    const line_items = [
+      {
+        price_data: {
+          currency: "usd",
+          product_data: {
+            name: `${title || "Supplemental Service"}${refSuffix}`,
+            tax_code: "txcd_20030000",
+          },
+          unit_amount: Math.round(amount * 100),
+        },
+        quantity: 1,
+      },
+    ];
+
+    const stripeCustomerId = await resolveStripeCustomerForPrefill({
+      customerEmail,
+      customerShipping,
+      dbUserId,
+      contractId,
+    });
+
+    const sessionMetadata = {
+      paymentKind: "change_order",
+      contractId: String(contractId),
+      changeOrderId: String(changeOrderId),
+      orderRef: orderRef || "",
+      platformFeeCents: String(platformFeeCents),
+      stripeConnectAccountId: connectAccountId,
+    };
+
+    const buyerReturnUrl = orderRef
+      ? `${process.env.REACT_APP_URL}/user/contract/${orderRef}`
+      : `${process.env.REACT_APP_URL}/user/dashboard`;
+
+    const session = await stripe.checkout.sessions.create({
+      ...(stripeCustomerId ? { customer: stripeCustomerId } : {}),
+      ...(!stripeCustomerId && customerEmail ? { customer_email: customerEmail } : {}),
+      line_items,
+      mode: "payment",
+      automatic_tax: { enabled: true },
+      ...(stripeCustomerId ? { customer_update: { shipping: "auto" } } : {}),
+      shipping_address_collection: { allowed_countries: ["US"] },
+      expires_at: Math.floor(Date.now() / 1000) + 86400, // 24 hours
+      success_url: buyerReturnUrl,
+      cancel_url: buyerReturnUrl,
+      metadata: sessionMetadata,
+      payment_intent_data: {
+        metadata: sessionMetadata,
+      },
+    });
+    return { url: session.url, id: session.id, expiresAt: new Date(session.expires_at * 1000) };
+  } catch (error) {
+    console.error("Error creating supplemental checkout session:", error);
     throw error;
   }
 };
@@ -820,3 +907,5 @@ export const pauseMemberSubscription = async (customerId) => {
     throw error;
   }
 };
+
+export { refundAcrossContractPayments } from "./refundAcrossContractPayments.js";

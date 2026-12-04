@@ -1,5 +1,42 @@
 import mongoose from "mongoose";
-import { contractStatus, payoutStatus } from "../contracts/contract.constants.js";
+import {
+  contractStatus,
+  payoutStatus,
+  changeOrderType,
+  changeOrderStatus,
+} from "../contracts/contract.constants.js";
+
+const ChangeOrderSchema = new mongoose.Schema({
+  type: {
+    type: String,
+    enum: Object.values(changeOrderType),
+    required: true,
+  },
+  title: { type: String, required: true },
+  description: { type: String },
+  evidencePhotos: [{ type: String }],
+  amount: { type: Number, required: true },
+  platformFee: { type: Number },
+  payoutAmount: { type: Number },
+  taxFee: { type: Number, default: 0 },
+  capturedCents: { type: Number },
+  refundedCents: { type: Number, default: 0 },
+  status: {
+    type: String,
+    enum: Object.values(changeOrderStatus),
+    default: changeOrderStatus.pending,
+  },
+  checkoutUrl: { type: String },
+  stripeCheckoutSessionId: { type: String },
+  stripePaymentIntentId: { type: String },
+  stripeRefundIds: [{ type: String }],
+  messageId: { type: mongoose.Schema.Types.ObjectId, ref: "Message" },
+  proposedBy: { type: mongoose.Schema.Types.ObjectId, ref: "Members" },
+  proposedAt: { type: Date, default: Date.now },
+  expiresAt: { type: Date },
+  respondedAt: { type: Date },
+  declineReason: { type: String },
+});
 
 const PendingResolutionSchema = new mongoose.Schema(
   {
@@ -154,6 +191,10 @@ const ContractSchema = new mongoose.Schema(
       name: { type: String },
       price: { type: Number },
     },
+    changeOrders: [ChangeOrderSchema],
+    supplementalServiceTotal: { type: Number, default: 0 },
+    baseCapturedCents: { type: Number },
+    baseRefundedCents: { type: Number, default: 0 },
   },
   {
     timestamps: true,

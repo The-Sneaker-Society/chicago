@@ -9,6 +9,7 @@ const chatTypeDefs = gql`
   enum MessageType {
     TEXT
     PRICE_PROPOSAL
+    CHANGE_ORDER_PROPOSAL
   }
 
   type PriceProposalMetadata {
@@ -17,6 +18,11 @@ const chatTypeDefs = gql`
     checkoutSessionId: String
     expiresAt: String
     status: String
+    changeOrderId: ID
+    changeOrderType: String
+    title: String
+    description: String
+    evidencePhotos: [String!]
   }
 
   type Chat {

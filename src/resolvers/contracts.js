@@ -404,7 +404,7 @@ const Mutation = {
   markWorkComplete: requireMember(async (parent, args, ctx, info) => {
     try {
       const { contractId } = args;
-      return await contractService.markWorkComplete(contractId, ctx.dbUser?._id);
+      return await contractService.markWorkComplete(contractId, ctx.dbUser?._id, publish);
     } catch (e) {
       if (e.message === contractErrors.CONTRACT_NOT_FOUND) {
         throw new Error("Contract not found");
@@ -414,7 +414,10 @@ const Mutation = {
           "Unauthorized: Contract does not belong to this member"
         );
       }
-      if (e.message === contractErrors.BAD_TRANSITION) {
+      if (
+        e.message === contractErrors.BAD_TRANSITION ||
+        e.message === contractErrors.PENDING_CHANGE_ORDER_BLOCKS_COMPLETION
+      ) {
         throw new UserInputError(e.message);
       }
       throw new Error(e);
@@ -518,7 +521,8 @@ const Mutation = {
       return await contractService.flagContract(
         contractId,
         ctx.dbUser?._id,
-        reason.trim()
+        reason.trim(),
+        publish
       );
     } catch (e) {
       if (e.message === contractErrors.CONTRACT_NOT_FOUND) {
@@ -769,9 +773,118 @@ const Mutation = {
       throw new Error(e.message || e);
     }
   }),
+  proposeChangeOrder: requireMember(async (parent, args, ctx) => {
+    try {
+      return await contractService.proposeChangeOrder(
+        ctx.dbUser._id,
+        args.input,
+        publish
+      );
+    } catch (e) {
+      if (e.message === contractErrors.CONTRACT_NOT_FOUND) {
+        throw new UserInputError("Contract not found");
+      }
+      if (e.message === contractErrors.UNAUTHORIZED) {
+        throw new ForbiddenError("Unauthorized: Contract does not belong to this member");
+      }
+      if (e.message === contractErrors.MEMBER_NOT_FOUND) {
+        throw new UserInputError("Member not found");
+      }
+      if (e.message === contractErrors.MEMBER_INACTIVE) {
+        throw new UserInputError("Restorer account is currently inactive");
+      }
+      if (e.message === contractErrors.MEMBER_STRIPE_NOT_CONNECTED) {
+        throw new UserInputError("Member is not connected to Stripe");
+      }
+      if (
+        e.message === contractErrors.CHANGE_ORDER_INVALID_STATE ||
+        e.message === contractErrors.CHANGE_ORDER_ALREADY_PENDING ||
+        e.message === contractErrors.CHANGE_ORDER_TOO_SMALL ||
+        e.message === contractErrors.CHANGE_ORDER_DETAILS_REQUIRED ||
+        e.message === contractErrors.CHANGE_ORDER_UNBOXING_REQUIRED
+      ) {
+        throw new UserInputError(e.message);
+      }
+      throw new Error(e.message || e);
+    }
+  }),
+  declineChangeOrder: requireClient(async (parent, args, ctx) => {
+    try {
+      return await contractService.declineChangeOrder(
+        args.contractId,
+        args.changeOrderId,
+        ctx.dbUser._id,
+        args.reason,
+        publish
+      );
+    } catch (e) {
+      if (e.message === contractErrors.CONTRACT_NOT_FOUND) {
+        throw new UserInputError("Contract not found");
+      }
+      if (e.message === contractErrors.UNAUTHORIZED) {
+        throw new ForbiddenError("Unauthorized: Contract does not belong to this client");
+      }
+      if (
+        e.message === contractErrors.CHANGE_ORDER_NOT_FOUND ||
+        e.message === contractErrors.CHANGE_ORDER_ALREADY_SETTLED
+      ) {
+        throw new UserInputError(e.message);
+      }
+      throw new Error(e.message || e);
+    }
+  }),
+  cancelChangeOrder: requireMember(async (parent, args, ctx) => {
+    try {
+      return await contractService.cancelChangeOrder(
+        args.contractId,
+        args.changeOrderId,
+        ctx.dbUser._id,
+        publish
+      );
+    } catch (e) {
+      if (e.message === contractErrors.CONTRACT_NOT_FOUND) {
+        throw new UserInputError("Contract not found");
+      }
+      if (e.message === contractErrors.UNAUTHORIZED) {
+        throw new ForbiddenError("Unauthorized: Contract does not belong to this member");
+      }
+      if (
+        e.message === contractErrors.CHANGE_ORDER_NOT_FOUND ||
+        e.message === contractErrors.CHANGE_ORDER_ALREADY_SETTLED
+      ) {
+        throw new UserInputError(e.message);
+      }
+      throw new Error(e.message || e);
+    }
+  }),
+};
+
+const toIsoOrNull = (val) => (val ? new Date(val).toISOString() : null);
+
+const ChangeOrder = {
+  id: (co) => co?._id?.toString() || co?.id || "",
+  evidencePhotos: (co) => co?.evidencePhotos || [],
+  stripeRefundIds: (co) => co?.stripeRefundIds || [],
+  messageId: (co) => (co?.messageId ? co.messageId.toString() : null),
+  proposedBy: (co) => (co?.proposedBy ? co.proposedBy.toString() : null),
+  proposedAt: (co) => toIsoOrNull(co?.proposedAt),
+  expiresAt: (co) => toIsoOrNull(co?.expiresAt),
+  respondedAt: (co) => toIsoOrNull(co?.respondedAt),
 };
 
 const Contract = {
+  changeOrders(parent) {
+    return parent?.changeOrders || [];
+  },
+  supplementalServiceTotal(parent) {
+    return parent?.supplementalServiceTotal ?? 0;
+  },
+  baseCapturedCents(parent) {
+    return parent?.baseCapturedCents ?? null;
+  },
+  baseRefundedCents(parent) {
+    return parent?.baseRefundedCents ?? 0;
+  },
   // Platform P&L (margins, Stripe fees, payout math) is admin-only data —
   // parties on a contract must never see what the platform earns.
   pnl(parent, args, ctx) {
@@ -886,4 +999,4 @@ const Contract = {
   },
 };
 
-export default { Query, Contract, Mutation };
+export default { Query, Contract, ChangeOrder, Mutation };

@@ -11,6 +11,7 @@ jest.mock("../config.js", () => ({
   stripe: {
     webhooks: { constructEvent: jest.fn() },
     checkout: { sessions: { list: jest.fn().mockResolvedValue({ data: [] }) } },
+    refunds: { create: jest.fn().mockResolvedValue({ id: "re_late_1" }) },
   },
 }));
 
@@ -28,15 +29,24 @@ jest.mock("../../shipping/shipping.repository.js", () => ({
 }));
 
 import ContractModel from "../../models/Contract.model.js";
+import MessageModel from "../../models/Messages.Model.js";
+import pubsub from "../../pubsub";
 import {
   computePayoutAmount,
   ensureLabels,
   handleStripeWebhook,
+  handleChangeOrderPayment,
   allowedEvents,
 } from "../stripeWebhookHandler.js";
 import { stripe } from "../config.js";
 import { syncStripeDataToKV } from "../../utils/redis/stripeSubscritpitonCache";
-import { contractStatus, contractEvent, payoutStatus } from "../../contracts/contract.constants.js";
+import {
+  contractStatus,
+  contractEvent,
+  payoutStatus,
+  changeOrderStatus,
+  CHANGE_ORDER_ELIGIBLE_STATUSES,
+} from "../../contracts/contract.constants.js";
 import { shippingService } from "../../shipping/shipping.service.js";
 import { shippingRepository } from "../../shipping/shipping.repository.js";
 
@@ -235,7 +245,10 @@ describe("Stripe chargeback webhooks (charge.dispute.created & charge.dispute.cl
     });
 
     expect(ContractModel.findOne).toHaveBeenCalledWith({
-      stripePaymentIntentId: "pi_cb1",
+      $or: [
+        { stripePaymentIntentId: "pi_cb1" },
+        { "changeOrders.stripePaymentIntentId": "pi_cb1" },
+      ],
     });
     expect(ContractModel.findOneAndUpdate).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -443,5 +456,409 @@ describe("Stripe chargeback webhooks (charge.dispute.created & charge.dispute.cl
 
     expect(ContractModel.findOneAndUpdate).not.toHaveBeenCalled();
     expect(syncStripeDataToKV).not.toHaveBeenCalled();
+  });
+
+  it("charge.dispute.created matches contracts via changeOrders.stripePaymentIntentId", async () => {
+    ContractModel.findOne.mockResolvedValue({
+      _id: "c_co_cb",
+      status: contractStatus.workInProgress,
+      payoutStatus: payoutStatus.pending,
+      changeOrders: [{ _id: "co1", stripePaymentIntentId: "pi_co_cb1", status: "PAID" }],
+      timeline: [],
+    });
+    ContractModel.findOneAndUpdate.mockResolvedValue({});
+
+    await dispatch({
+      type: "charge.dispute.created",
+      data: {
+        object: {
+          id: "dp_co1",
+          payment_intent: "pi_co_cb1",
+          reason: "fraudulent",
+          amount: 4500,
+        },
+      },
+    });
+
+    expect(ContractModel.findOne).toHaveBeenCalledWith({
+      $or: [
+        { stripePaymentIntentId: "pi_co_cb1" },
+        { "changeOrders.stripePaymentIntentId": "pi_co_cb1" },
+      ],
+    });
+    expect(ContractModel.findOneAndUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({ _id: "c_co_cb" }),
+      expect.objectContaining({
+        status: contractStatus.underManualReview,
+        payoutStatus: payoutStatus.frozen,
+      })
+    );
+  });
+});
+
+describe("Supplemental Change Order Stripe webhooks", () => {
+  const originalSecret = process.env.STRIPE_WEBHOOK_SECRET;
+  let res;
+  let next;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    process.env.STRIPE_WEBHOOK_SECRET = "whsec_test";
+    res = {
+      status: jest.fn().mockReturnThis(),
+      send: jest.fn(),
+      json: jest.fn(),
+    };
+    next = jest.fn();
+  });
+
+  afterAll(() => {
+    process.env.STRIPE_WEBHOOK_SECRET = originalSecret;
+  });
+
+  const dispatch = async (event) => {
+    stripe.webhooks.constructEvent.mockReturnValue(event);
+    await handleStripeWebhook(
+      { headers: { "stripe-signature": "sig" }, rawBody: "{}" },
+      res,
+      next
+    );
+    expect(next).not.toHaveBeenCalled();
+    expect(res.json).toHaveBeenCalledWith({ received: true });
+  };
+
+  it("checkout.session.completed with changeOrderId atomically marks PAID, $inc rollups, and publishes MESSAGE_UPDATED without running base contract payment", async () => {
+    ContractModel.findById.mockResolvedValue({
+      _id: "c1",
+      status: contractStatus.workInProgress,
+      changeOrders: [
+        { _id: "co1", title: "Midsole reglue", amount: 40, status: changeOrderStatus.pending },
+      ],
+      timeline: [],
+    });
+    ContractModel.findOneAndUpdate.mockResolvedValue({ _id: "c1" });
+    MessageModel.findOneAndUpdate.mockResolvedValue({
+      _id: "m1",
+      chatId: "chat1",
+      senderId: "mem1",
+      content: "Change order",
+      senderType: "MEMBER",
+      type: "CHANGE_ORDER_PROPOSAL",
+      metadata: { status: "paid", changeOrderId: "co1" },
+      createdAt: new Date("2026-12-01T00:00:00Z"),
+    });
+
+    await dispatch({
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          id: "cs_co_1",
+          payment_intent: "pi_co_1",
+          amount_total: 4320, // $40 service + $3.20 tax
+          total_details: { amount_tax: 320 },
+          metadata: {
+            paymentKind: "change_order",
+            contractId: "c1",
+            changeOrderId: "co1",
+            platformFeeCents: "600",
+            stripeConnectAccountId: "acct_1",
+          },
+        },
+      },
+    });
+
+    expect(ContractModel.findOneAndUpdate).toHaveBeenCalledWith(
+      {
+        _id: "c1",
+        status: { $in: CHANGE_ORDER_ELIGIBLE_STATUSES },
+        changeOrders: {
+          $elemMatch: { _id: "co1", status: changeOrderStatus.pending },
+        },
+      },
+      expect.objectContaining({
+        $set: expect.objectContaining({
+          "changeOrders.$.status": changeOrderStatus.paid,
+          "changeOrders.$.stripePaymentIntentId": "pi_co_1",
+          "changeOrders.$.taxFee": 3.2,
+          "changeOrders.$.capturedCents": 4320,
+        }),
+        $inc: {
+          supplementalServiceTotal: 40,
+          platformFee: 6,
+          payoutAmount: 34,
+          taxFee: 3.2,
+        },
+        $push: {
+          timeline: expect.objectContaining({
+            event: contractEvent.changeOrderPaid,
+          }),
+        },
+      }),
+      { new: true }
+    );
+    expect(ContractModel.findByIdAndUpdate).not.toHaveBeenCalled();
+    expect(shippingService.createInboundLabel).not.toHaveBeenCalled();
+    expect(pubsub.publish).toHaveBeenCalledWith(
+      "MESSAGE_UPDATED chat1",
+      expect.objectContaining({
+        messageUpdated: expect.objectContaining({ id: "m1" }),
+      })
+    );
+    expect(syncStripeDataToKV).not.toHaveBeenCalled();
+  });
+
+  it("handleChangeOrderPayment is idempotent on duplicate webhook delivery with same payment_intent", async () => {
+    ContractModel.findById.mockResolvedValue({
+      _id: "c1",
+      status: contractStatus.workInProgress,
+      changeOrders: [
+        {
+          _id: "co1",
+          amount: 40,
+          status: changeOrderStatus.paid,
+          stripePaymentIntentId: "pi_co_1",
+        },
+      ],
+    });
+
+    await handleChangeOrderPayment({
+      id: "cs_co_1",
+      payment_intent: "pi_co_1",
+      amount_total: 4320,
+      total_details: { amount_tax: 320 },
+      metadata: { contractId: "c1", changeOrderId: "co1", platformFeeCents: "600" },
+    });
+
+    expect(ContractModel.findOneAndUpdate).not.toHaveBeenCalled();
+    expect(stripe.refunds.create).not.toHaveBeenCalled();
+  });
+
+  it("handleChangeOrderPayment auto-refunds late payment when CO was canceled/declined or contract left custody", async () => {
+    const canceledState = {
+      _id: "c1",
+      status: contractStatus.underManualReview,
+      changeOrders: [
+        { _id: "co1", amount: 40, status: changeOrderStatus.canceled },
+      ],
+      timeline: [],
+    };
+    ContractModel.findById.mockResolvedValue(canceledState);
+    ContractModel.findOneAndUpdate.mockResolvedValue(null);
+    ContractModel.findByIdAndUpdate.mockResolvedValue({});
+    stripe.refunds.create.mockResolvedValue({ id: "re_late_1" });
+
+    await handleChangeOrderPayment({
+      id: "cs_co_late",
+      payment_intent: "pi_co_late",
+      amount_total: 4000,
+      total_details: { amount_tax: 0 },
+      metadata: { contractId: "c1", changeOrderId: "co1", platformFeeCents: "600" },
+    });
+
+    expect(stripe.refunds.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payment_intent: "pi_co_late",
+        reason: "requested_by_customer",
+        metadata: expect.objectContaining({
+          contractId: "c1",
+          reason: "late_change_order_payment",
+          changeOrderId: "co1",
+        }),
+      }),
+      { idempotencyKey: "late_co_refund_co1_pi_co_late" }
+    );
+    expect(ContractModel.findOneAndUpdate).toHaveBeenCalledWith(
+      {
+        _id: "c1",
+        timeline: {
+          $not: {
+            $elemMatch: {
+              event: contractEvent.changeOrderLatePaymentRefunded,
+              reason: { $regex: "pi_co_late" },
+            },
+          },
+        },
+      },
+      expect.objectContaining({
+        $push: {
+          timeline: expect.objectContaining({
+            event: contractEvent.changeOrderLatePaymentRefunded,
+            actor: "stripe",
+          }),
+        },
+      })
+    );
+  });
+
+  it("handleChangeOrderPayment treats REFUNDED CO with matching payment_intent as idempotent retry", async () => {
+    ContractModel.findById.mockResolvedValue({
+      _id: "c1",
+      status: contractStatus.canceled,
+      changeOrders: [
+        {
+          _id: "co1",
+          amount: 40,
+          status: changeOrderStatus.refunded,
+          stripePaymentIntentId: "pi_co_1",
+        },
+      ],
+    });
+
+    await handleChangeOrderPayment({
+      id: "cs_co_1",
+      payment_intent: "pi_co_1",
+      amount_total: 4320,
+      total_details: { amount_tax: 320 },
+      metadata: { contractId: "c1", changeOrderId: "co1", platformFeeCents: "600" },
+    });
+
+    expect(ContractModel.findOneAndUpdate).not.toHaveBeenCalled();
+    expect(stripe.refunds.create).not.toHaveBeenCalled();
+  });
+
+  it("handleChangeOrderPayment falls back to serviceCents + taxCents when session.amount_total is missing", async () => {
+    ContractModel.findById.mockResolvedValue({
+      _id: "c1",
+      status: contractStatus.workInProgress,
+      changeOrders: [{ _id: "co1", amount: 40, status: changeOrderStatus.pending, title: "Laces" }],
+    });
+    ContractModel.findOneAndUpdate.mockResolvedValue({ _id: "c1" });
+    MessageModel.findOneAndUpdate.mockResolvedValue(null);
+
+    await handleChangeOrderPayment({
+      id: "cs_co_notot",
+      payment_intent: "pi_co_notot",
+      total_details: { amount_tax: 320 },
+      metadata: { contractId: "c1", changeOrderId: "co1", platformFeeCents: "600" },
+    });
+
+    expect(ContractModel.findOneAndUpdate).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.objectContaining({
+        $set: expect.objectContaining({
+          "changeOrders.$.capturedCents": 4320,
+        }),
+      }),
+      { new: true }
+    );
+  });
+
+  it("checkout.session.expired with changeOrderId transitions PENDING -> EXPIRED, expires chat message only when still pending, and skips subscription KV sync", async () => {
+    ContractModel.findOneAndUpdate.mockResolvedValue({ _id: "c1" });
+    MessageModel.findOneAndUpdate.mockResolvedValue({
+      _id: "m_exp",
+      chatId: "chat1",
+      senderId: "mem1",
+      content: "Proposal",
+      senderType: "MEMBER",
+      type: "CHANGE_ORDER_PROPOSAL",
+      metadata: { status: "expired" },
+      createdAt: new Date("2026-12-01T00:00:00Z"),
+    });
+
+    await dispatch({
+      type: "checkout.session.expired",
+      data: {
+        object: {
+          id: "cs_co_exp",
+          customer: "cus_should_not_sync",
+          metadata: {
+            paymentKind: "change_order",
+            contractId: "c1",
+            changeOrderId: "co1",
+          },
+        },
+      },
+    });
+
+    expect(ContractModel.findOneAndUpdate).toHaveBeenCalledWith(
+      {
+        _id: "c1",
+        changeOrders: {
+          $elemMatch: { _id: "co1", status: changeOrderStatus.pending },
+        },
+      },
+      expect.objectContaining({
+        $set: expect.objectContaining({
+          "changeOrders.$.status": changeOrderStatus.expired,
+          "changeOrders.$.respondedAt": expect.any(Date),
+        }),
+        $push: {
+          timeline: expect.objectContaining({
+            event: contractEvent.changeOrderExpired,
+          }),
+        },
+      }),
+      { new: true }
+    );
+    expect(MessageModel.findOneAndUpdate).toHaveBeenCalledWith(
+      {
+        "metadata.checkoutSessionId": "cs_co_exp",
+        "metadata.status": "pending",
+      },
+      { "metadata.status": "expired" },
+      { new: true }
+    );
+    expect(syncStripeDataToKV).not.toHaveBeenCalled();
+  });
+
+  it("checkout.session.expired does NOT overwrite declined/canceled chat proposal message when CO already transitioned", async () => {
+    ContractModel.findOneAndUpdate.mockResolvedValue(null);
+
+    await dispatch({
+      type: "checkout.session.expired",
+      data: {
+        object: {
+          id: "cs_co_already_declined",
+          customer: "cus_ignored",
+          metadata: {
+            paymentKind: "change_order",
+            contractId: "c1",
+            changeOrderId: "co1",
+          },
+        },
+      },
+    });
+
+    expect(MessageModel.findOneAndUpdate).not.toHaveBeenCalled();
+    expect(pubsub.publish).not.toHaveBeenCalled();
+    expect(syncStripeDataToKV).not.toHaveBeenCalled();
+  });
+
+  it("base checkout.session.completed persists baseCapturedCents", async () => {
+    ContractModel.findById
+      .mockReturnValueOnce({ select: jest.fn().mockResolvedValue({ paymentStatus: null }) })
+      .mockReturnValueOnce({ select: jest.fn().mockResolvedValue({ shippingFee: 20, insuranceFee: 5 }) })
+      .mockResolvedValueOnce({ _id: "c_base", status: contractStatus.canceled });
+    ContractModel.findByIdAndUpdate.mockResolvedValue({});
+    MessageModel.findOneAndUpdate.mockResolvedValue(null);
+
+    await dispatch({
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          id: "cs_base_1",
+          payment_intent: "pi_base_1",
+          amount_total: 13300,
+          total_details: { amount_tax: 800 },
+          metadata: {
+            contractId: "c_base",
+            platformFeeCents: "1500",
+            stripeConnectAccountId: "acct_1",
+          },
+        },
+      },
+    });
+
+    expect(ContractModel.findByIdAndUpdate).toHaveBeenCalledWith(
+      "c_base",
+      expect.objectContaining({
+        stripePaymentIntentId: "pi_base_1",
+        baseCapturedCents: 13300,
+        payoutAmount: 85,
+        platformFee: 15,
+        taxFee: 8,
+      })
+    );
   });
 });
