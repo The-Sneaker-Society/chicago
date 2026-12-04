@@ -56,6 +56,24 @@ export const chatRepository = {
     return await doc.save();
   },
 
+  async updateMessageStatusById(messageId, status) {
+    if (!messageId) return null;
+    return await MessageModel.findByIdAndUpdate(
+      messageId,
+      { $set: { "metadata.status": status } },
+      { new: true }
+    );
+  },
+
+  async updateMessageStatusByCheckoutSessionId(checkoutSessionId, status) {
+    if (!checkoutSessionId) return null;
+    return await MessageModel.findOneAndUpdate(
+      { "metadata.checkoutSessionId": checkoutSessionId },
+      { $set: { "metadata.status": status } },
+      { new: true }
+    );
+  },
+
   async findChatsByMemberId(memberId) {
     return await ChatModel.find({ memberId });
   },

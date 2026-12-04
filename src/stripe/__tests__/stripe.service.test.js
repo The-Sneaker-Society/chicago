@@ -18,7 +18,7 @@ jest.mock("../../config/redis", () => ({ get: jest.fn() }));
 jest.mock("../../utils/redis/stripeSubscritpitonCache", () => ({ syncStripeDataToKV: jest.fn() }));
 
 import { stripe } from "../config.js";
-import { createPaymentIntent } from "../stripe.service.js";
+import { createPaymentIntent, createSupplementalCheckoutSession } from "../stripe.service.js";
 
 describe("createPaymentIntent platformFee", () => {
   beforeEach(() => jest.clearAllMocks());
@@ -164,5 +164,88 @@ describe("createPaymentIntent platformFee", () => {
     const call = stripe.checkout.sessions.create.mock.calls[0][0];
     expect(call.customer).toBeUndefined();
     expect(call.customer_email).toBe("t@e.com");
+  });
+});
+
+describe("createSupplementalCheckoutSession", () => {
+  beforeEach(() => jest.clearAllMocks());
+
+  it("creates a single service line item with txcd_20030000, automatic_tax, 15% platformFeeCents, and change_order metadata", async () => {
+    const expUnix = Math.floor(Date.now() / 1000) + 86400;
+    stripe.checkout.sessions.create.mockResolvedValue({
+      url: "https://checkout.stripe.com/co1",
+      id: "cs_co_1",
+      expires_at: expUnix,
+    });
+    stripe.customers.list.mockResolvedValue({ data: [{ id: "cus_co1", metadata: { dbUserId: "u1" } }] });
+
+    const res = await createSupplementalCheckoutSession({
+      connectAccountId: "acct_123",
+      amount: 40,
+      contractId: "cid_1",
+      changeOrderId: "co_1",
+      title: "Midsole reglue",
+      orderRef: "SS-CO1234",
+      customerEmail: "buyer@example.com",
+      customerShipping: {
+        name: "Jane Doe",
+        line1: "1 Main St",
+        city: "Chicago",
+        state: "IL",
+        postal_code: "60601",
+        country: "US",
+      },
+      dbUserId: "u1",
+    });
+
+    expect(res).toEqual({
+      url: "https://checkout.stripe.com/co1",
+      id: "cs_co_1",
+      expiresAt: new Date(expUnix * 1000),
+    });
+
+    const call = stripe.checkout.sessions.create.mock.calls[0][0];
+    expect(call.line_items).toHaveLength(1);
+    expect(call.line_items[0].price_data.unit_amount).toBe(4000);
+    expect(call.line_items[0].price_data.product_data.tax_code).toBe("txcd_20030000");
+    expect(call.line_items[0].price_data.product_data.name).toContain("Midsole reglue");
+    expect(call.line_items[0].price_data.product_data.name).toContain("SS-CO1234");
+    expect(call.automatic_tax).toEqual({ enabled: true });
+    expect(call.customer).toBe("cus_co1");
+    expect(call.customer_update).toEqual({ shipping: "auto" });
+    expect(call.shipping_address_collection).toEqual({ allowed_countries: ["US"] });
+    expect(call.success_url).toMatch(/\/user\/contract\/SS-CO1234$/);
+    expect(call.cancel_url).toMatch(/\/user\/contract\/SS-CO1234$/);
+    const expectedMeta = {
+      paymentKind: "change_order",
+      contractId: "cid_1",
+      changeOrderId: "co_1",
+      orderRef: "SS-CO1234",
+      platformFeeCents: "600",
+      stripeConnectAccountId: "acct_123",
+    };
+    expect(call.metadata).toEqual(expectedMeta);
+    expect(call.payment_intent_data.metadata).toEqual(expectedMeta);
+  });
+
+  it("falls back to /user/dashboard when orderRef is missing", async () => {
+    const expUnix = Math.floor(Date.now() / 1000) + 86400;
+    stripe.checkout.sessions.create.mockResolvedValue({
+      url: "https://checkout.stripe.com/co2",
+      id: "cs_co_2",
+      expires_at: expUnix,
+    });
+
+    await createSupplementalCheckoutSession({
+      connectAccountId: "acct_123",
+      amount: 15,
+      contractId: "cid_2",
+      changeOrderId: "co_2",
+      title: "Waterproof coat",
+    });
+
+    const call = stripe.checkout.sessions.create.mock.calls[0][0];
+    expect(call.success_url).toMatch(/\/user\/dashboard$/);
+    expect(call.cancel_url).toMatch(/\/user\/dashboard$/);
   });
 });

@@ -70,6 +70,12 @@ export const contractEvent = Object.freeze({
   returnShipmentChargedToMember: "RETURN_SHIPMENT_CHARGED_TO_MEMBER",
   payoutWithheldForDebt: "PAYOUT_WITHHELD_FOR_DEBT",
   debtWrittenOff: "DEBT_WRITTEN_OFF",
+  changeOrderProposed: "CHANGE_ORDER_PROPOSED",
+  changeOrderPaid: "CHANGE_ORDER_PAID",
+  changeOrderDeclined: "CHANGE_ORDER_DECLINED",
+  changeOrderCanceled: "CHANGE_ORDER_CANCELED",
+  changeOrderExpired: "CHANGE_ORDER_EXPIRED",
+  changeOrderLatePaymentRefunded: "CHANGE_ORDER_LATE_PAYMENT_REFUNDED",
 });
 
 // Backwards-compat alias — prefer contractEvent in new code
@@ -127,6 +133,28 @@ export const platformFee = Object.freeze({
   rate: 0.15, // 15%
 });
 
+// ─── Supplemental Change Orders & Mid-Contract Upsells ───────
+export const changeOrderType = Object.freeze({
+  scopeExpansion: "SCOPE_EXPANSION",
+  upsell: "UPSELL",
+});
+
+export const changeOrderStatus = Object.freeze({
+  pending: "PENDING",
+  paid: "PAID",
+  declined: "DECLINED",
+  expired: "EXPIRED",
+  canceled: "CANCELED",
+  refunded: "REFUNDED",
+});
+
+export const CHANGE_ORDER_MIN_AMOUNT = 5;
+
+export const CHANGE_ORDER_ELIGIBLE_STATUSES = Object.freeze([
+  contractStatus.arrivedAtMember,
+  contractStatus.workInProgress,
+]);
+
 export const contractErrors = Object.freeze({
   CONTRACT_NOT_FOUND: "CONTRACT_NOT_FOUND",
   MEMBER_NOT_FOUND: "MEMBER_NOT_FOUND",
@@ -163,4 +191,12 @@ export const contractErrors = Object.freeze({
   LEDGER_CONCURRENT_MODIFICATION: "LEDGER_CONCURRENT_MODIFICATION",
   ACCOUNT_SUSPENDED: "ACCOUNT_SUSPENDED",
   MEMBER_INACTIVE: "MEMBER_INACTIVE",
+  CHANGE_ORDER_INVALID_STATE: "CHANGE_ORDER_INVALID_STATE",
+  CHANGE_ORDER_ALREADY_PENDING: "CHANGE_ORDER_ALREADY_PENDING",
+  CHANGE_ORDER_TOO_SMALL: "CHANGE_ORDER_TOO_SMALL",
+  CHANGE_ORDER_NOT_FOUND: "CHANGE_ORDER_NOT_FOUND",
+  CHANGE_ORDER_ALREADY_SETTLED: "CHANGE_ORDER_ALREADY_SETTLED",
+  CHANGE_ORDER_DETAILS_REQUIRED: "CHANGE_ORDER_DETAILS_REQUIRED",
+  CHANGE_ORDER_UNBOXING_REQUIRED: "CHANGE_ORDER_UNBOXING_REQUIRED",
+  PENDING_CHANGE_ORDER_BLOCKS_COMPLETION: "PENDING_CHANGE_ORDER_BLOCKS_COMPLETION",
 });

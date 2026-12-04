@@ -315,7 +315,7 @@ describe("completeReturnForRefund", () => {
         adminReason: "Delivered back to customer",
       },
       contractId: "c1",
-      idempotencyKey: "return_refund_c1_8000",
+      idempotencyKey: "return_refund_c1_8000_base_pi_1",
     });
     // 3000 gross payout - 1000 debt = 2000 transfer
     expect(stripeService.releasePayoutToMember).toHaveBeenCalledWith("acct_1", 2000, "c1");

@@ -1,5 +1,17 @@
 import mongoose from "mongoose";
-import { createPaymentIntent, expireCheckoutSession, releasePayoutToMember, refundContractPayment, getPaymentIntentDetails } from "../stripe/stripe.service";
+import {
+  createPaymentIntent,
+  createSupplementalCheckoutSession,
+  expireCheckoutSession,
+  releasePayoutToMember,
+  refundContractPayment,
+  getPaymentIntentDetails,
+} from "../stripe/stripe.service";
+import {
+  refundAcrossContractPayments,
+  computeContractCapturedCents,
+  computeRemainingRefundableCents,
+} from "../stripe/refundAcrossContractPayments.js";
 import { assertTransition } from "./contract.transitions.js";
 import { contractRepository } from "./contract.repository.js";
 import { memberRepository } from "../members/member.repository.js";
@@ -33,6 +45,10 @@ import {
   UNBOXING_MIN_PHOTOS,
   HIGH_VALUE_PHOTO_THRESHOLD,
   PUBLIC_SUSPENSION_REASON,
+  changeOrderType,
+  changeOrderStatus,
+  CHANGE_ORDER_MIN_AMOUNT,
+  CHANGE_ORDER_ELIGIBLE_STATUSES,
 } from "./contract.constants.js";
 
 // Mongo status value -> camelCase response key, derived so it can never
@@ -115,6 +131,13 @@ const PUBLIC_TIMELINE_NOTES = Object.freeze({
   [contractEvent.returnForRefundCompleted]: "Return completed and refund issued",
   [contractEvent.chargebackOpened]: "Payment dispute opened with card issuer",
   [contractEvent.chargebackClosed]: "Payment dispute closed with card issuer",
+  [contractEvent.changeOrderProposed]: "Change order proposed",
+  [contractEvent.changeOrderPaid]: "Change order accepted and paid",
+  [contractEvent.changeOrderDeclined]: "Change order declined",
+  [contractEvent.changeOrderCanceled]: "Change order canceled",
+  [contractEvent.changeOrderExpired]: "Change order expired",
+  [contractEvent.changeOrderLatePaymentRefunded]:
+    "Late change order payment automatically refunded",
 });
 
 const isRedactedTimelineEvent = (eventName = "") =>
@@ -181,6 +204,144 @@ const derivePublicResolutionOutcome = (contract) => {
   }
   const winningEvent = bestEvent || lastUndatedEvent;
   return winningEvent ? PUBLIC_TIMELINE_NOTES[winningEvent] || null : null;
+};
+
+const toMessagePayload = (msg) => ({
+  id: msg._id,
+  chatId: msg.chatId,
+  senderId: msg.senderId,
+  content: msg.content,
+  senderType: msg.senderType,
+  type: msg.type,
+  metadata: msg.metadata,
+  createdAt: msg.createdAt,
+});
+
+const updateChangeOrderMessageStatus = async (co, chatId, newStatus, publish) => {
+  try {
+    let updatedMsg = null;
+    if (co?.messageId && typeof chatRepository.updateMessageStatusById === "function") {
+      updatedMsg = await chatRepository.updateMessageStatusById(co.messageId, newStatus);
+    } else if (
+      co?.stripeCheckoutSessionId &&
+      typeof chatRepository.updateMessageStatusByCheckoutSessionId === "function"
+    ) {
+      updatedMsg = await chatRepository.updateMessageStatusByCheckoutSessionId(
+        co.stripeCheckoutSessionId,
+        newStatus
+      );
+    }
+    if (updatedMsg && publish) {
+      const targetChatId = updatedMsg.chatId || chatId;
+      publish(`MESSAGE_UPDATED ${targetChatId}`, {
+        messageUpdated: toMessagePayload(updatedMsg),
+      });
+    }
+  } catch (e) {
+    // Best-effort chat sync — never block state transition
+  }
+};
+
+const expireStalePendingChangeOrders = async (contract, publish, now = new Date()) => {
+  const pending = (contract?.changeOrders || []).filter(
+    (co) => co?.status === changeOrderStatus.pending
+  );
+  if (pending.length === 0) return [];
+
+  const livePending = [];
+  for (const co of pending) {
+    const expTime = co.expiresAt ? new Date(co.expiresAt).getTime() : NaN;
+    if (Number.isFinite(expTime) && expTime <= now.getTime()) {
+      const coId = co._id != null ? co._id : co.id;
+      const transitioned = await contractRepository.transitionPendingChangeOrder(
+        contract._id,
+        coId,
+        changeOrderStatus.expired,
+        {
+          respondedAt: now,
+          timelineEntry: {
+            event: contractEvent.changeOrderExpired,
+            date: now,
+            actor: "system",
+            reason: `Expired change order: ${co.title || coId}`,
+          },
+        }
+      );
+      if (transitioned) {
+        co.status = changeOrderStatus.expired;
+        co.respondedAt = now;
+        if (co.stripeCheckoutSessionId) {
+          await expireCheckoutSession(co.stripeCheckoutSessionId).catch(() => {});
+        }
+        await updateChangeOrderMessageStatus(co, contract.chatId, "expired", publish);
+      }
+    } else {
+      livePending.push(co);
+    }
+  }
+  return livePending;
+};
+
+const cancelPendingChangeOrdersForContract = async (
+  contract,
+  { reason = "Auto-canceled", actor = "system", publish = null } = {}
+) => {
+  const pending = (contract?.changeOrders || []).filter(
+    (co) => co?.status === changeOrderStatus.pending
+  );
+  if (pending.length === 0) return;
+
+  const now = new Date();
+  for (const co of pending) {
+    const coId = co._id != null ? co._id : co.id;
+    const transitioned = await contractRepository.transitionPendingChangeOrder(
+      contract._id,
+      coId,
+      changeOrderStatus.canceled,
+      {
+        respondedAt: now,
+        timelineEntry: {
+          event: contractEvent.changeOrderCanceled,
+          date: now,
+          actor,
+          reason,
+        },
+      }
+    );
+    if (transitioned) {
+      co.status = changeOrderStatus.canceled;
+      co.respondedAt = now;
+      if (co.stripeCheckoutSessionId) {
+        await expireCheckoutSession(co.stripeCheckoutSessionId).catch(() => {});
+      }
+      await updateChangeOrderMessageStatus(co, contract.chatId, "canceled", publish);
+    }
+  }
+};
+
+const hasRefundablePayment = (contract) =>
+  Boolean(
+    contract?.stripePaymentIntentId ||
+      (contract?.changeOrders || []).some(
+        (co) => co?.status === changeOrderStatus.paid && Boolean(co?.stripePaymentIntentId)
+      )
+  );
+
+const persistRefundedPi = async (contractId, target, sliceCents, refund) => {
+  if (target.kind === "change_order") {
+    const newRefundedCents = (target.refundedCents || 0) + sliceCents;
+    const isFullyRefunded =
+      target.capturedCents > 0 ? newRefundedCents >= target.capturedCents : true;
+    await contractRepository.recordChangeOrderRefund(
+      contractId,
+      target.changeOrderId,
+      sliceCents,
+      refund?.id,
+      isFullyRefunded
+    );
+  } else {
+    await contractRepository.recordBaseRefund(contractId, sliceCents);
+  }
 };
 
 export const contractService = {
@@ -857,6 +1018,10 @@ export const contractService = {
       "taxFee",
       "disputeResolutionInProgress",
       "pendingResolution",
+      "changeOrders",
+      "supplementalServiceTotal",
+      "baseCapturedCents",
+      "baseRefundedCents",
     ];
     const cleanData = { ...data };
     for (const key of DENYLIST) {
@@ -1326,7 +1491,7 @@ export const contractService = {
    * actor + reason. No Stripe reversal at flag time — admin resolution
    * (#11) reuses refundContractPayment.
    */
-  async flagContract(contractId, partyDbId, reason = "") {
+  async flagContract(contractId, partyDbId, reason = "", publish = null) {
     const contract = partyDbId
       ? await contractRepository.findByIdForParty(contractId, partyDbId)
       : null;
@@ -1348,6 +1513,13 @@ export const contractService = {
         preDisputeStatus: contract.status,
         preDisputePayoutStatus: contract.payoutStatus || payoutStatus.pending,
       },
+    });
+    // Auto-cancel any pending change orders so the client cannot pay a stale
+    // supplemental checkout while the contract is under dispute review.
+    await cancelPendingChangeOrdersForContract(contract, {
+      reason: "Auto-canceled because contract entered dispute review",
+      actor,
+      publish,
     });
     return true;
   },
@@ -1416,7 +1588,7 @@ export const contractService = {
    * awaiting batch dropoff (READY_FOR_RETURN). The return-label + packing
    * photo + ship flow lives on that state; payout/cancel/cron are untouched.
    */
-  async markWorkComplete(contractId, memberDbId) {
+  async markWorkComplete(contractId, memberDbId, publish = null) {
     const contract = memberDbId
       ? await contractRepository.findByIdForParty(contractId, memberDbId)
       : null;
@@ -1429,10 +1601,345 @@ export const contractService = {
     if (contract.status !== contractStatus.workInProgress) {
       throw new Error(contractErrors.BAD_TRANSITION);
     }
+    // Auto-expire any stale PENDING change orders first; block completion if a
+    // live PENDING change order still awaits client response.
+    const livePending = await expireStalePendingChangeOrders(contract, publish);
+    if (livePending.length > 0) {
+      throw new Error(contractErrors.PENDING_CHANGE_ORDER_BLOCKS_COMPLETION);
+    }
     // transitionTo returns the updated doc — resolvers expose Boolean!.
     await this.transitionTo(contractId, contractStatus.readyForReturn, {
       timelinePayload: { event: contractEvent.readyForReturn },
     });
+    return true;
+  },
+
+  /**
+   * Proposes a supplemental change order (SCOPE_EXPANSION or UPSELL) while
+   * shoes are in restorer custody (ARRIVED_AT_MEMBER or WORK_IN_PROGRESS).
+   * Enforces max 1 live PENDING change order, $5 minimum floor, and
+   * SCOPE_EXPANSION evidence/unboxing gates.
+   */
+  async proposeChangeOrder(memberDbId, input = {}, publish = null) {
+    const { contractId, type, title, description, amount, evidencePhotos } = input;
+    const contract = await contractRepository.findById(contractId);
+    if (!contract) {
+      throw new Error(contractErrors.CONTRACT_NOT_FOUND);
+    }
+    if (!memberDbId || contract.memberId.toString() !== memberDbId.toString()) {
+      throw new Error(contractErrors.UNAUTHORIZED);
+    }
+
+    const member = await memberRepository.findById(memberDbId);
+    if (!member) {
+      throw new Error(contractErrors.MEMBER_NOT_FOUND);
+    }
+    if (member.isActive === false || member.deletedAt) {
+      throw new Error(contractErrors.MEMBER_INACTIVE);
+    }
+    if (!member.stripeConnectAccountId) {
+      throw new Error(contractErrors.MEMBER_STRIPE_NOT_CONNECTED);
+    }
+
+    if (!CHANGE_ORDER_ELIGIBLE_STATUSES.includes(contract.status)) {
+      throw new Error(contractErrors.CHANGE_ORDER_INVALID_STATE);
+    }
+
+    if (!Object.values(changeOrderType).includes(type)) {
+      throw new Error(contractErrors.CHANGE_ORDER_DETAILS_REQUIRED);
+    }
+
+    const trimmedTitle = typeof title === "string" ? title.trim() : "";
+    if (!trimmedTitle) {
+      throw new Error(contractErrors.CHANGE_ORDER_DETAILS_REQUIRED);
+    }
+
+    const numericAmount = Number(amount);
+    const amountCents = Math.round(numericAmount * 100);
+    if (
+      !Number.isFinite(numericAmount) ||
+      amountCents < CHANGE_ORDER_MIN_AMOUNT * 100
+    ) {
+      throw new Error(contractErrors.CHANGE_ORDER_TOO_SMALL);
+    }
+    const normalizedAmount = amountCents / 100;
+
+    const trimmedDescription = typeof description === "string" ? description.trim() : "";
+    const cleanPhotos = Array.isArray(evidencePhotos)
+      ? evidencePhotos
+          .map((p) => (typeof p === "string" ? p.trim() : ""))
+          .filter(Boolean)
+      : [];
+
+    if (type === changeOrderType.scopeExpansion) {
+      if (!trimmedDescription || cleanPhotos.length < 1) {
+        throw new Error(contractErrors.CHANGE_ORDER_DETAILS_REQUIRED);
+      }
+      if (
+        contract.status === contractStatus.arrivedAtMember &&
+        (contract.unboxingPhotos || []).length < UNBOXING_MIN_PHOTOS
+      ) {
+        throw new Error(contractErrors.CHANGE_ORDER_UNBOXING_REQUIRED);
+      }
+    }
+
+    // Auto-expire any stale PENDING change orders before enforcing max-1-pending
+    const livePending = await expireStalePendingChangeOrders(contract, publish);
+    if (livePending.length > 0) {
+      throw new Error(contractErrors.CHANGE_ORDER_ALREADY_PENDING);
+    }
+
+    // Best-effort client address prefill for Stripe Tax (matches createContractCheckout)
+    let customerEmail = null;
+    let customerShipping = null;
+    let customerDbId = null;
+    try {
+      const client = await userRepository.findById(contract.clientId);
+      customerEmail = client?.email || null;
+      customerDbId = client?._id ? String(client._id) : null;
+      customerShipping =
+        client?.addressLineOne && client?.city && client?.zipcode
+          ? {
+              name: [client.firstName, client.lastName].filter(Boolean).join(" ") || undefined,
+              line1: client.addressLineOne,
+              line2: client.addressLineTwo || undefined,
+              city: client.city,
+              state: client.state || undefined,
+              postal_code: client.zipcode,
+              country: client.country || "US",
+            }
+          : null;
+    } catch (e) {
+      console.log(`[CHANGE_ORDER_PREFILL_SKIP] contract ${contractId}: ${e.message}`);
+    }
+
+    const changeOrderId = new mongoose.Types.ObjectId();
+    const platformFeeCents = Math.round(normalizedAmount * platformFee.rate * 100);
+    const payoutAmountCents = amountCents - platformFeeCents;
+    const platformFeeDollars = platformFeeCents / 100;
+    const payoutAmountDollars = payoutAmountCents / 100;
+
+    const session = await createSupplementalCheckoutSession({
+      connectAccountId: member.stripeConnectAccountId,
+      amount: normalizedAmount,
+      contractId: contract._id.toString(),
+      changeOrderId: changeOrderId.toString(),
+      title: trimmedTitle,
+      orderRef: contract.orderRef || null,
+      customerEmail,
+      customerShipping,
+      dbUserId: customerDbId,
+    });
+
+    const now = new Date();
+    const changeOrderDoc = {
+      _id: changeOrderId,
+      type,
+      title: trimmedTitle,
+      description: trimmedDescription || null,
+      evidencePhotos: cleanPhotos,
+      amount: normalizedAmount,
+      platformFee: platformFeeDollars,
+      payoutAmount: payoutAmountDollars,
+      taxFee: 0,
+      refundedCents: 0,
+      status: changeOrderStatus.pending,
+      checkoutUrl: session.url,
+      stripeCheckoutSessionId: session.id,
+      stripeRefundIds: [],
+      proposedBy: member._id || memberDbId,
+      proposedAt: now,
+      expiresAt: session.expiresAt,
+    };
+
+    const updatedContract = await contractRepository.pushPendingChangeOrder(
+      contract._id,
+      CHANGE_ORDER_ELIGIBLE_STATUSES,
+      changeOrderDoc,
+      {
+        event: contractEvent.changeOrderProposed,
+        date: now,
+        actor: "member",
+        reason: `${
+          type === changeOrderType.scopeExpansion ? "Scope expansion" : "Upsell"
+        }: ${trimmedTitle} ($${normalizedAmount.toFixed(2)})`,
+      }
+    );
+
+    if (!updatedContract) {
+      if (session?.id) {
+        await expireCheckoutSession(session.id).catch(() => {});
+      }
+      throw new Error(contractErrors.CHANGE_ORDER_ALREADY_PENDING);
+    }
+
+    // Ensure contract chat exists (auto-create & link if missing)
+    let chatId = contract.chatId;
+    if (!chatId) {
+      const chatName =
+        `${contract.shoeDetails?.brand || ""} ${contract.shoeDetails?.model || ""}`.trim() ||
+        "Contract Chat";
+      const savedChat = await chatRepository.createChat({
+        name: chatName,
+        memberId: contract.memberId,
+        userId: contract.clientId,
+        contractId: contract._id,
+      });
+      chatId = savedChat._id;
+      await contractRepository.updateById(contract._id, {
+        chatId,
+        $push: { timeline: { event: contractEvent.chatInitiated, date: new Date() } },
+      });
+    }
+
+    const newMessage = await chatRepository.createMessage({
+      senderId: memberDbId.toString(),
+      content: `Change order proposal: ${trimmedTitle} ($${normalizedAmount.toFixed(2)})`,
+      senderType: "MEMBER",
+      chatId: chatId.toString(),
+      type: "CHANGE_ORDER_PROPOSAL",
+      metadata: {
+        price: normalizedAmount,
+        checkoutUrl: session.url,
+        checkoutSessionId: session.id,
+        expiresAt: session.expiresAt,
+        status: "pending",
+        changeOrderId: changeOrderId.toString(),
+        changeOrderType: type,
+        title: trimmedTitle,
+        description: trimmedDescription || null,
+        evidencePhotos: cleanPhotos,
+      },
+    });
+
+    if (newMessage?._id) {
+      changeOrderDoc.messageId = newMessage._id;
+      await contractRepository.setChangeOrderMessageId(
+        contract._id,
+        changeOrderId,
+        newMessage._id
+      );
+      await chatRepository.updateChatById(chatId, {
+        $push: { messages: newMessage._id },
+      });
+      if (publish) {
+        publish(`MESSAGE_CREATED ${chatId}`, {
+          subscribeToChat: toMessagePayload(newMessage),
+        });
+      }
+    }
+
+    return {
+      ...changeOrderDoc,
+      id: changeOrderId.toString(),
+    };
+  },
+
+  /**
+   * Client declines a pending supplemental change order. Expires the Stripe
+   * checkout session and marks the chat proposal card as "declined".
+   */
+  async declineChangeOrder(
+    contractId,
+    changeOrderId,
+    clientDbId,
+    reason = "",
+    publish = null
+  ) {
+    const contract = await contractRepository.findById(contractId);
+    if (!contract) {
+      throw new Error(contractErrors.CONTRACT_NOT_FOUND);
+    }
+    if (!clientDbId || contract.clientId.toString() !== clientDbId.toString()) {
+      throw new Error(contractErrors.UNAUTHORIZED);
+    }
+
+    const co = (contract.changeOrders || []).find(
+      (c) => String(c._id || c.id) === String(changeOrderId)
+    );
+    if (!co) {
+      throw new Error(contractErrors.CHANGE_ORDER_NOT_FOUND);
+    }
+    if (co.status !== changeOrderStatus.pending) {
+      throw new Error(contractErrors.CHANGE_ORDER_ALREADY_SETTLED);
+    }
+
+    const now = new Date();
+    const trimmedReason = typeof reason === "string" ? reason.trim() : "";
+    const transitioned = await contractRepository.transitionPendingChangeOrder(
+      contract._id,
+      co._id || changeOrderId,
+      changeOrderStatus.declined,
+      {
+        respondedAt: now,
+        declineReason: trimmedReason || null,
+        timelineEntry: {
+          event: contractEvent.changeOrderDeclined,
+          date: now,
+          actor: "client",
+          reason: trimmedReason || `Declined change order: ${co.title}`,
+        },
+      }
+    );
+    if (!transitioned) {
+      throw new Error(contractErrors.CHANGE_ORDER_ALREADY_SETTLED);
+    }
+
+    if (co.stripeCheckoutSessionId) {
+      await expireCheckoutSession(co.stripeCheckoutSessionId).catch(() => {});
+    }
+    await updateChangeOrderMessageStatus(co, contract.chatId, "declined", publish);
+
+    return true;
+  },
+
+  /**
+   * Owning member cancels (withdraws) a pending supplemental change order.
+   * Expires the Stripe checkout session and marks the chat card as "canceled".
+   */
+  async cancelChangeOrder(contractId, changeOrderId, memberDbId, publish = null) {
+    const contract = await contractRepository.findById(contractId);
+    if (!contract) {
+      throw new Error(contractErrors.CONTRACT_NOT_FOUND);
+    }
+    if (!memberDbId || contract.memberId.toString() !== memberDbId.toString()) {
+      throw new Error(contractErrors.UNAUTHORIZED);
+    }
+
+    const co = (contract.changeOrders || []).find(
+      (c) => String(c._id || c.id) === String(changeOrderId)
+    );
+    if (!co) {
+      throw new Error(contractErrors.CHANGE_ORDER_NOT_FOUND);
+    }
+    if (co.status !== changeOrderStatus.pending) {
+      throw new Error(contractErrors.CHANGE_ORDER_ALREADY_SETTLED);
+    }
+
+    const now = new Date();
+    const transitioned = await contractRepository.transitionPendingChangeOrder(
+      contract._id,
+      co._id || changeOrderId,
+      changeOrderStatus.canceled,
+      {
+        respondedAt: now,
+        timelineEntry: {
+          event: contractEvent.changeOrderCanceled,
+          date: now,
+          actor: "member",
+          reason: `Canceled change order: ${co.title}`,
+        },
+      }
+    );
+    if (!transitioned) {
+      throw new Error(contractErrors.CHANGE_ORDER_ALREADY_SETTLED);
+    }
+
+    if (co.stripeCheckoutSessionId) {
+      await expireCheckoutSession(co.stripeCheckoutSessionId).catch(() => {});
+    }
+    await updateChangeOrderMessageStatus(co, contract.chatId, "canceled", publish);
+
     return true;
   },
 
@@ -1620,6 +2127,14 @@ export const contractService = {
     }
 
     const actor = ctx?.role || "client";
+
+    // Auto-cancel any pending supplemental change orders on contract cancellation
+    await cancelPendingChangeOrdersForContract(contract, {
+      reason: "Auto-canceled due to contract cancellation",
+      actor,
+      publish,
+    });
+
     let refundCents = 0;
 
     // Stage B: Post-payment cancellation — gate auto-refund strictly to READY_TO_SHIP.
@@ -1801,6 +2316,10 @@ export const contractService = {
       contract,
       chatMessages,
       pnl,
+      changeOrders: contract.changeOrders || [],
+      supplementalServiceTotal: contract.supplementalServiceTotal ?? 0,
+      baseCapturedCents: contract.baseCapturedCents ?? null,
+      baseRefundedCents: contract.baseRefundedCents ?? 0,
     };
   },
 
@@ -1822,21 +2341,25 @@ export const contractService = {
     }
 
     let moneyMoved = false;
-    let refund = null;
+    let refundIds = [];
     try {
-      if (contract.stripePaymentIntentId) {
-        refund = await refundContractPayment({
-          paymentIntentId: contract.stripePaymentIntentId,
+      if (hasRefundablePayment(contract)) {
+        await refundAcrossContractPayments({
+          contract,
+          amountCents: null,
           // Stripe's `reason` is a fixed enum; our own outcome goes in metadata.
           reason: "requested_by_customer",
           metadata: {
             disputeOutcome: "dispute_resolved_customer",
             ...(reason ? { adminReason: String(reason).slice(0, 500) } : {}),
           },
-          contractId: contract._id,
-          idempotencyKey: `dispute_refund_user_${contract._id}`,
+          idempotencyPrefix: `dispute_refund_user_${contract._id}`,
+          onPiRefunded: async (target, sliceCents, refund) => {
+            moneyMoved = true;
+            if (refund?.id) refundIds.push(refund.id);
+            await persistRefundedPi(contract._id, target, sliceCents, refund);
+          },
         });
-        moneyMoved = true;
       }
 
       const fullCapturedCents = Math.round(
@@ -1885,7 +2408,7 @@ export const contractService = {
         await contractRepository.releaseResolutionClaim(contract._id).catch(() => {});
       } else {
         console.error(
-          `[DISPUTE_SETTLEMENT] contract ${contract._id} refund=${refund?.id || "none"} moved money before persistence failure:`,
+          `[DISPUTE_SETTLEMENT] contract ${contract._id} refund=${refundIds.join(",") || "none"} moved money before persistence failure:`,
           err?.message || err
         );
       }
@@ -2045,12 +2568,8 @@ export const contractService = {
       throw new Error(contractErrors.DISPUTE_NOT_OPEN);
     }
 
-    const totalCapturedDollars =
-      Number(contract.price ?? contract.proposedPrice ?? 0) +
-      Number(contract.shippingFee || 0) +
-      Number(contract.insuranceFee || 0) +
-      Number(contract.taxFee || 0);
-    const totalCapturedCents = Math.round(totalCapturedDollars * 100);
+    const totalCapturedCents = computeContractCapturedCents(contract);
+    const maxRefundableCents = computeRemainingRefundableCents(contract);
 
     // Integer cents only: NaN/float/negative inputs must never reach Stripe.
     if (
@@ -2059,7 +2578,9 @@ export const contractService = {
       refundCents < 0 ||
       payoutCents < 0 ||
       !Number.isFinite(totalCapturedCents) ||
-      refundCents + payoutCents > totalCapturedCents
+      !Number.isFinite(maxRefundableCents) ||
+      refundCents > maxRefundableCents ||
+      refundCents + payoutCents > maxRefundableCents
     ) {
       throw new Error(contractErrors.INVALID_SPLIT_AMOUNT);
     }
@@ -2096,22 +2617,25 @@ export const contractService = {
     }
 
     let moneyMoved = false;
-    let refund = null;
+    let refundIds = [];
     let transfer = null;
     try {
-      if (refundCents > 0 && contract.stripePaymentIntentId) {
-        refund = await refundContractPayment({
-          paymentIntentId: contract.stripePaymentIntentId,
+      if (refundCents > 0 && hasRefundablePayment(contract)) {
+        await refundAcrossContractPayments({
+          contract,
           amountCents: refundCents,
           reason: "requested_by_customer",
           metadata: {
             disputeOutcome: "dispute_inconclusive",
             ...(reason ? { adminReason: String(reason).slice(0, 500) } : {}),
           },
-          contractId: contract._id,
-          idempotencyKey: `dispute_refund_split_${contract._id}_${refundCents}`,
+          idempotencyPrefix: `dispute_refund_split_${contract._id}_${refundCents}`,
+          onPiRefunded: async (target, sliceCents, refund) => {
+            moneyMoved = true;
+            if (refund?.id) refundIds.push(refund.id);
+            await persistRefundedPi(contract._id, target, sliceCents, refund);
+          },
         });
-        moneyMoved = true;
       }
 
       if (payoutCents > 0 && netPayoutCents > 0) {
@@ -2187,7 +2711,7 @@ export const contractService = {
         await contractRepository.releaseResolutionClaim(contract._id).catch(() => {});
       } else {
         console.error(
-          `[DISPUTE_SETTLEMENT] contract ${contract._id} refund=${refund?.id || "none"} transfer=${transfer?.id || "none"} moved money before persistence failure:`,
+          `[DISPUTE_SETTLEMENT] contract ${contract._id} refund=${refundIds.join(",") || "none"} transfer=${transfer?.id || "none"} moved money before persistence failure:`,
           err?.message || err
         );
       }
@@ -2299,12 +2823,8 @@ export const contractService = {
     }
 
     const normalizedPayoutCents = payoutCents == null ? 0 : payoutCents;
-    const totalCapturedDollars =
-      Number(contract.price ?? contract.proposedPrice ?? 0) +
-      Number(contract.shippingFee || 0) +
-      Number(contract.insuranceFee || 0) +
-      Number(contract.taxFee || 0);
-    const totalCapturedCents = Math.round(totalCapturedDollars * 100);
+    const totalCapturedCents = computeContractCapturedCents(contract);
+    const maxRefundableCents = computeRemainingRefundableCents(contract);
 
     if (
       !Number.isInteger(refundCents) ||
@@ -2312,7 +2832,9 @@ export const contractService = {
       refundCents < 0 ||
       normalizedPayoutCents < 0 ||
       !Number.isFinite(totalCapturedCents) ||
-      refundCents + normalizedPayoutCents > totalCapturedCents
+      !Number.isFinite(maxRefundableCents) ||
+      refundCents > maxRefundableCents ||
+      refundCents + normalizedPayoutCents > maxRefundableCents
     ) {
       throw new Error(contractErrors.INVALID_SPLIT_AMOUNT);
     }
@@ -2396,12 +2918,8 @@ export const contractService = {
     const banMember = Boolean(pr.banMember);
     const reason = pr.reason || "";
 
-    const totalCapturedDollars =
-      Number(contract.price ?? contract.proposedPrice ?? 0) +
-      Number(contract.shippingFee || 0) +
-      Number(contract.insuranceFee || 0) +
-      Number(contract.taxFee || 0);
-    const totalCapturedCents = Math.round(totalCapturedDollars * 100);
+    const totalCapturedCents = computeContractCapturedCents(contract);
+    const maxRefundableCents = computeRemainingRefundableCents(contract);
 
     if (
       !Number.isInteger(refundCents) ||
@@ -2409,7 +2927,9 @@ export const contractService = {
       refundCents < 0 ||
       payoutCents < 0 ||
       !Number.isFinite(totalCapturedCents) ||
-      refundCents + payoutCents > totalCapturedCents
+      !Number.isFinite(maxRefundableCents) ||
+      refundCents > maxRefundableCents ||
+      refundCents + payoutCents > maxRefundableCents
     ) {
       throw new Error(contractErrors.INVALID_SPLIT_AMOUNT);
     }
@@ -2444,22 +2964,25 @@ export const contractService = {
     }
 
     let moneyMoved = false;
-    let refund = null;
+    let refundIds = [];
     let transfer = null;
     try {
-      if (refundCents > 0 && contract.stripePaymentIntentId) {
-        refund = await refundContractPayment({
-          paymentIntentId: contract.stripePaymentIntentId,
+      if (refundCents > 0 && hasRefundablePayment(contract)) {
+        await refundAcrossContractPayments({
+          contract,
           amountCents: refundCents,
           reason: "requested_by_customer",
           metadata: {
             disputeOutcome: "return_for_refund_completed",
             ...(reason ? { adminReason: String(reason).slice(0, 500) } : {}),
           },
-          contractId: contract._id,
-          idempotencyKey: `return_refund_${contract._id}_${refundCents}`,
+          idempotencyPrefix: `return_refund_${contract._id}_${refundCents}`,
+          onPiRefunded: async (target, sliceCents, refund) => {
+            moneyMoved = true;
+            if (refund?.id) refundIds.push(refund.id);
+            await persistRefundedPi(contract._id, target, sliceCents, refund);
+          },
         });
-        moneyMoved = true;
       }
 
       if (payoutCents > 0 && netPayoutCents > 0) {
@@ -2536,7 +3059,7 @@ export const contractService = {
         await contractRepository.releaseResolutionClaim(contract._id).catch(() => {});
       } else {
         console.error(
-          `[DISPUTE_SETTLEMENT] contract ${contract._id} refund=${refund?.id || "none"} transfer=${transfer?.id || "none"} moved money before persistence failure:`,
+          `[DISPUTE_SETTLEMENT] contract ${contract._id} refund=${refundIds.join(",") || "none"} transfer=${transfer?.id || "none"} moved money before persistence failure:`,
           err?.message || err
         );
       }
@@ -2733,7 +3256,9 @@ export const contractService = {
 
 export function computeContractPnL(contract) {
   if (!contract) return null;
-  const servicePrice = Number(contract.price != null ? contract.price : contract.proposedPrice || 0);
+  const baseServicePrice = Number(contract.price != null ? contract.price : contract.proposedPrice || 0);
+  const supplementalServiceTotal = Number(contract.supplementalServiceTotal || 0);
+  const servicePrice = Math.round((baseServicePrice + supplementalServiceTotal) * 100) / 100;
   const shippingFee = Number(contract.shippingFee || 0);
   const insuranceFee = Number(contract.insuranceFee || 0);
   const taxFee = Number(contract.taxFee || 0);
@@ -2805,8 +3330,24 @@ export function computeContractPnL(contract) {
         : 0
   );
 
+  const paidCoCount = (contract.changeOrders || []).filter(
+    (co) =>
+      co?.status === changeOrderStatus.paid ||
+      co?.status === changeOrderStatus.refunded
+  ).length;
+  const hasBasePayment = Boolean(
+    contract.stripePaymentIntentId ||
+      contract.baseCapturedCents > 0 ||
+      baseServicePrice > 0 ||
+      shippingFee > 0 ||
+      insuranceFee > 0
+  );
+  const paymentCount =
+    grossCollected > 0
+      ? (hasBasePayment ? 1 : paidCoCount > 0 ? 0 : 1) + paidCoCount
+      : 0;
   const estimatedStripeFee = grossCollected > 0
-    ? Math.round((grossCollected * 0.029 + 0.30) * 100) / 100
+    ? Math.round((grossCollected * 0.029 + 0.30 * paymentCount) * 100) / 100
     : 0;
 
   // On canceled/refunded contracts, refunded sales tax is returned to the customer rather than remitted.

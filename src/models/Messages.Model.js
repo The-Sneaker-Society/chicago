@@ -21,7 +21,7 @@ const MessageSchema = new mongoose.Schema(
     },
     type: {
       type: String,
-      enum: ["TEXT", "PRICE_PROPOSAL"],
+      enum: ["TEXT", "PRICE_PROPOSAL", "CHANGE_ORDER_PROPOSAL"],
       default: "TEXT",
     },
     metadata: {
@@ -31,8 +31,13 @@ const MessageSchema = new mongoose.Schema(
       expiresAt: Date,
       status: {
         type: String,
-        enum: ["pending", "paid", "expired", "superseded", "canceled"],
+        enum: ["pending", "paid", "expired", "superseded", "canceled", "declined"],
       },
+      changeOrderId: String,
+      changeOrderType: String,
+      title: String,
+      description: String,
+      evidencePhotos: [String],
     },
   },
   {
