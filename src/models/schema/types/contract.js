@@ -463,7 +463,7 @@ const contractTypeDefs = gql`
     getContractList: [ContractListItem!]!
     adminDisputeQueue(limit: Int, offset: Int): DisputeQueueResponse!
     adminDisputeDetail(orderRef: String!): DisputeDetail!
-    adminContracts(status: String, search: String, limit: Int, offset: Int): AdminContractsResponse!
+    adminContracts(status: String, search: String, timeframe: String, limit: Int, offset: Int): AdminContractsResponse!
     memberOutstandingDebt(memberId: ID!): Float!
     memberLedgerEntries(memberId: ID!): [MemberLedgerEntry!]!
     memberDebtStatus(memberId: ID!): MemberDebtStatus!

@@ -122,6 +122,7 @@ const Query = {
       return await contractService.getAdminContracts({
         status: args.status,
         search: args.search,
+        timeframe: args.timeframe,
         limit: args.limit,
         offset: args.offset,
       });

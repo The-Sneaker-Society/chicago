@@ -199,10 +199,32 @@ export const contractService = {
     return await contractRepository.findAll(filter);
   },
 
-  async getAdminContracts({ status, search, limit = 50, offset = 0 } = {}) {
+  async getAdminContracts({ status, search, timeframe, limit = 50, offset = 0 } = {}) {
     let contracts = await contractRepository.findAll({});
     // Sort newest first
     contracts.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+
+    // Apply timeframe filter before metrics so KPIs, counts, and rows stay consistent.
+    const tf = typeof timeframe === "string" ? timeframe.trim().toUpperCase() : "ALL";
+    const now = new Date();
+    let cutoff = null;
+    if (tf === "7D") {
+      cutoff = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+    } else if (tf === "30D") {
+      cutoff = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+    } else if (tf === "MTD") {
+      cutoff = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    } else if (tf === "YTD") {
+      cutoff = new Date(Date.UTC(now.getUTCFullYear(), 0, 1));
+    } else if (tf === "1Y") {
+      cutoff = new Date(now.getTime() - 365 * 24 * 60 * 60 * 1000);
+    }
+    if (cutoff) {
+      contracts = contracts.filter((c) => {
+        const created = c.createdAt ? new Date(c.createdAt) : null;
+        return created && created >= cutoff;
+      });
+    }
 
     // Calculate portfolio-wide metrics across all contracts
     // Realized metrics only: unpaid negotiation-stage contracts (and unpaid
