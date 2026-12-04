@@ -120,6 +120,11 @@ const contractTypeDefs = gql`
     outboundTransactionId: String
     inboundLabelUrl: String
     outboundLabelUrl: String
+    outboundLabelStatus: String
+    outboundLabelError: String
+    outboundLabelAttemptedAt: String
+    returnShipTo: ReturnShipTo
+    labelCostActual: Float
     inboundRateId: String
     outboundRateId: String
     inboundTracking: TrackingDetails
@@ -276,6 +281,30 @@ const contractTypeDefs = gql`
   input RepairDetailsInput {
     clientNotes: String
     memberNotes: String
+  }
+
+  type ReturnShipTo {
+    name: String
+    street1: String
+    street2: String
+    city: String
+    state: String
+    zip: String
+    country: String
+    phone: String
+    email: String
+  }
+
+  input ReturnShipToInput {
+    name: String
+    street1: String!
+    street2: String
+    city: String!
+    state: String!
+    zip: String!
+    country: String
+    phone: String
+    email: String
   }
 
   input UpdateContractInput {
@@ -539,6 +568,8 @@ const contractTypeDefs = gql`
     startWork(contractId: ID!): Boolean!
     markWorkComplete(contractId: ID!): Boolean!
     markReturnShipped(contractId: ID!): Boolean!
+    retryOutboundLabel(contractId: ID!): Boolean!
+    updateContractReturnAddress(contractId: ID!, data: ReturnShipToInput!): Boolean!
     uploadUnboxingPhotos(contractId: ID!, keys: [String!]!): Boolean!
     uploadPackagingPhotos(contractId: ID!, keys: [String!]!): Boolean!
     uploadReturnPackagingPhotos(contractId: ID!, keys: [String!]!): Boolean!

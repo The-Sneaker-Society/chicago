@@ -2,7 +2,10 @@ import dotenv from "dotenv";
 import { Shippo } from "shippo";
 import { stripe } from "../stripe/config.js";
 import redis from "../config/redis.js";
-import { contractErrors } from "../contracts/contract.constants.js";
+import {
+  contractErrors,
+  changeOrderStatus,
+} from "../contracts/contract.constants.js";
 import { memberRepository } from "../members/member.repository.js";
 import { userRepository } from "../users/user.repository.js";
 import {
@@ -74,8 +77,30 @@ const toShippoAddress = (doc, fallbackName) => ({
 
 const isAddressComplete = (addr) => Boolean(addr.city && addr.zip && addr.street1);
 
+const toShippoSnapshotAddress = (addr, fallbackName) => ({
+  name: addr?.name || fallbackName,
+  street1: addr?.street1 || addr?.addressLineOne || "",
+  street2: addr?.street2 || addr?.addressLineTwo || "",
+  city: addr?.city || "",
+  state: addr?.state || "",
+  zip: addr?.zip || addr?.zipcode || "",
+  country: addr?.country || "US",
+  phone: addr?.phone || addr?.phoneNumber || "",
+  email: addr?.email || "",
+});
+
 export const servicePriceOf = (contract) =>
   contract?.price ?? contract?.proposedPrice ?? contract?.selectedServiceMenuItem?.price ?? null;
+
+/**
+ * Add-on service work is prepaid before the outbound label is minted, so
+ * the return shipment's insured value must include it. Refunded/canceled
+ * change orders never count.
+ */
+export const paidChangeOrderTotal = (contract) =>
+  (contract?.changeOrders || [])
+    .filter((co) => co?.status === changeOrderStatus.paid)
+    .reduce((sum, co) => sum + (Number(co?.amount) || 0), 0);
 
 export const shippingService = {
   /**
@@ -114,6 +139,45 @@ export const shippingService = {
   },
 
   /**
+   * Outbound addresses are resolved at mint time, days after checkout.
+   * Prefer the frozen inbound snapshot for the member pickup, and the
+   * admin-editable returnShipTo for the client destination; fall back to
+   * live profiles when a snapshot is missing/incomplete.
+   */
+  async buildOutboundAddresses(contract) {
+    const [client, member] = await Promise.all([
+      userRepository.findById(contract.clientId),
+      memberRepository.findById(contract.memberId),
+    ]);
+    if (!client || !member) {
+      throw new Error(contractErrors.MISSING_SHIPPING_ADDRESS);
+    }
+
+    const snapshotMember = contract?.addressSnapshot?.shipTo
+      ? toShippoSnapshotAddress(contract.addressSnapshot.shipTo, "Member")
+      : null;
+    const returnAddress =
+      contract?.returnShipTo || contract?.addressSnapshot?.returnShipTo;
+    const snapshotClient = returnAddress
+      ? toShippoSnapshotAddress(returnAddress, "Client")
+      : null;
+
+    const memberAddr =
+      snapshotMember && isAddressComplete(snapshotMember)
+        ? snapshotMember
+        : toShippoAddress(member, "Member");
+    const clientAddr =
+      snapshotClient && isAddressComplete(snapshotClient)
+        ? snapshotClient
+        : toShippoAddress(client, "Client");
+
+    if (!isAddressComplete(clientAddr) || !isAddressComplete(memberAddr)) {
+      throw new Error(contractErrors.MISSING_SHIPPING_ADDRESS);
+    }
+    return { client: clientAddr, member: memberAddr };
+  },
+
+  /**
    * Whether XCover applies at all. Coverage is platform-funded on every
    * shipment (any declared value) — the $1000 threshold gates CHARGING the
    * user, never coverage. Only an explicit opt-out (waiver) removes it.
@@ -141,8 +205,18 @@ export const shippingService = {
   insuranceAmountFor(contract, leg) {
     const declared = Number(contract?.declaredMarketValue) || 0;
     const servicePrice = Number(servicePriceOf(contract)) || 0;
-    const amount =
-      leg === "outbound" ? declared + servicePrice : declared;
+    const outboundValue = declared + servicePrice + paidChangeOrderTotal(contract);
+    const amount = leg === "outbound" ? outboundValue : declared;
+    // Checkout keeps its existing validation (throw). Deferred outbound
+    // mints clamp to XCover's per-package ceiling instead of failing after
+    // the work is complete.
+    if (leg === "outbound" && amount > insuranceMaxAmount) {
+      return {
+        amount: String(insuranceMaxAmount),
+        currency: "USD",
+        content: insuranceContent,
+      };
+    }
     if (amount > insuranceMaxAmount) {
       throw new Error(contractErrors.INSURANCE_OVER_MAX);
     }
@@ -179,8 +253,65 @@ export const shippingService = {
     return this.createLabel(contract, "inbound");
   },
 
+  /**
+   * Deferred outbound purchase. Checkout rate ids expire after ~7 days, so
+   * this ALWAYS re-quotes a fresh outbound shipment and buys a fresh rate.
+   * The original service token is preferred; discontinued services fall
+   * back to the cheapest available rate and report that for the timeline.
+   */
   async createOutboundLabel(contract) {
-    return this.createLabel(contract, "outbound");
+    const client = shippoClient();
+    const { client: clientAddr, member: memberAddr } =
+      await this.buildOutboundAddresses(contract);
+    const parcel = parcelPresets[contract.shippingPreset ?? shippingPreset.single];
+    if (!parcel) {
+      throw new Error(contractErrors.INVALID_SHIPPING_PRESET);
+    }
+    const insurance = this.insuranceFor(contract, "outbound");
+    const signature = this.signatureExtra(contract, undefined);
+    const extra = { ...(insurance ? { insurance } : {}), ...(signature ? signature : {}) };
+
+    const shipment = await client.shipments.create({
+      addressFrom: memberAddr,
+      addressTo: clientAddr,
+      parcels: [parcel],
+      extra: Object.keys(extra).length ? extra : undefined,
+      async: false,
+    });
+    const rates = [...(shipment.rates || [])].sort(
+      (a, b) => parseFloat(a.amount) - parseFloat(b.amount)
+    );
+    if (!rates.length) {
+      throw new Error(contractErrors.SHIPPO_RATE_UNAVAILABLE);
+    }
+
+    const storedToken = contract.outboundServiceToken;
+    const tokenOf = (rate) =>
+      rate?.servicelevel?.extended_token || rate?.servicelevel?.token || "";
+    const matched = storedToken
+      ? rates.find((rate) => tokenOf(rate) === storedToken)
+      : null;
+    const chosen = matched || rates[0];
+    const serviceToken = tokenOf(chosen);
+    const insurancePremium =
+      parseFloat(
+        chosen.includedInsurancePrice ?? chosen.included_insurance_price
+      ) || 0;
+
+    const label = await this.purchaseRate(
+      chosen.objectId || chosen.object_id,
+      {
+        fallbackCarrier: chosen.provider,
+        shipmentId: shipment.objectId || shipment.object_id,
+      }
+    );
+    return {
+      ...label,
+      serviceToken,
+      serviceFallback: Boolean(storedToken && !matched),
+      requestedServiceToken: storedToken || null,
+      insurancePremium,
+    };
   },
 
   /**
@@ -334,8 +465,10 @@ export const shippingService = {
   },
 
   async createLabel(contract, leg) {
-    const storedRateId =
-      leg === "inbound" ? contract.inboundRateId : contract.outboundRateId;
+    if (leg === "outbound") {
+      return this.createOutboundLabel(contract);
+    }
+    const storedRateId = contract.inboundRateId;
     if (storedRateId) {
       // Checkout-time choice: buy exactly what the client picked.
       try {

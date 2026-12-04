@@ -36,6 +36,7 @@ jest.mock("../../shipping/shipping.service.js", () => ({
     normalizeTrackingStatus: jest.fn(),
     verifyShippoEvent: jest.fn(),
     quoteRoundTrip: jest.fn(),
+    createOutboundLabel: jest.fn(),
   },
 }));
 jest.mock("../../shipping/shipping.repository.js", () => ({
@@ -44,6 +45,8 @@ jest.mock("../../shipping/shipping.repository.js", () => ({
     findByTrackingNumber: jest.fn(),
     saveLabels: jest.fn(),
     pushTimeline: jest.fn(),
+    claimOutboundLabel: jest.fn(),
+    markOutboundLabelFailed: jest.fn(),
   },
 }));
 
@@ -505,7 +508,11 @@ describe("Escrow & Dispute (plan-escrow-dispute.md §1–4, §6)", () => {
   describe("READY_FOR_RETURN: markWorkComplete → pack → markReturnShipped", () => {
     const wip = () => baseContract({ status: contractStatus.workInProgress });
     const ready = (overrides = {}) =>
-      baseContract({ status: contractStatus.readyForReturn, ...overrides });
+      baseContract({
+        status: contractStatus.readyForReturn,
+        outboundLabelUrl: "https://label.test/outbound.pdf",
+        ...overrides,
+      });
 
     test("markWorkComplete: WORK_IN_PROGRESS → READY_FOR_RETURN + event", async () => {
       const contract = wip();

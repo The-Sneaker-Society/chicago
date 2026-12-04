@@ -42,6 +42,9 @@ export const contractEvent = Object.freeze({
   insuranceDeclined: "INSURANCE_DECLINED",
   inboundLabelGenerated: "INBOUND_LABEL_GENERATED",
   outboundLabelGenerated: "OUTBOUND_LABEL_GENERATED",
+  outboundLabelFailed: "OUTBOUND_LABEL_FAILED",
+  outboundServiceFallback: "OUTBOUND_SERVICE_FALLBACK",
+  returnAddressUpdated: "RETURN_ADDRESS_UPDATED",
   labelGenerationFailed: "LABEL_GENERATION_FAILED",
   inboundShipped: "INBOUND_SHIPPED",
   inboundDelivered: "INBOUND_DELIVERED",
@@ -155,6 +158,14 @@ export const CHANGE_ORDER_ELIGIBLE_STATUSES = Object.freeze([
   contractStatus.workInProgress,
 ]);
 
+// Deferred outbound-label purchase lifecycle.
+export const outboundLabelStatus = Object.freeze({
+  none: "NONE",
+  purchasing: "PURCHASING",
+  ready: "READY",
+  failed: "FAILED",
+});
+
 export const contractErrors = Object.freeze({
   CONTRACT_NOT_FOUND: "CONTRACT_NOT_FOUND",
   MEMBER_NOT_FOUND: "MEMBER_NOT_FOUND",
@@ -199,4 +210,9 @@ export const contractErrors = Object.freeze({
   CHANGE_ORDER_DETAILS_REQUIRED: "CHANGE_ORDER_DETAILS_REQUIRED",
   CHANGE_ORDER_UNBOXING_REQUIRED: "CHANGE_ORDER_UNBOXING_REQUIRED",
   PENDING_CHANGE_ORDER_BLOCKS_COMPLETION: "PENDING_CHANGE_ORDER_BLOCKS_COMPLETION",
+  OUTBOUND_LABEL_NOT_READY: "OUTBOUND_LABEL_NOT_READY",
+  OUTBOUND_LABEL_ALREADY_MINTED: "OUTBOUND_LABEL_ALREADY_MINTED",
+  OUTBOUND_LABEL_IN_PROGRESS: "OUTBOUND_LABEL_IN_PROGRESS",
+  RETURN_ADDRESS_LOCKED: "RETURN_ADDRESS_LOCKED",
+  INVALID_RETURN_ADDRESS: "INVALID_RETURN_ADDRESS",
 });

@@ -4,6 +4,7 @@ import {
   payoutStatus,
   changeOrderType,
   changeOrderStatus,
+  outboundLabelStatus,
 } from "../contracts/contract.constants.js";
 
 const ChangeOrderSchema = new mongoose.Schema({
@@ -123,6 +124,19 @@ const ContractSchema = new mongoose.Schema(
     outboundTransactionId: { type: String },
     inboundLabelUrl: { type: String },
     outboundLabelUrl: { type: String },
+    // Deferred outbound purchase state, exposed to member/admin retry UIs.
+    outboundLabelStatus: {
+      type: String,
+      enum: Object.values(outboundLabelStatus),
+      default: outboundLabelStatus.none,
+    },
+    outboundLabelError: { type: String },
+    outboundLabelAttemptedAt: { type: Date },
+    // Admin-editable destination for the return leg. Frozen once the
+    // outbound label is minted.
+    returnShipTo: { type: mongoose.Schema.Types.Mixed, default: undefined },
+    returnShipToUpdatedAt: { type: Date },
+    returnShipToUpdatedBy: { type: String },
     // Checkout-chosen Shippo rates (live rate shopping): bought verbatim
     // post-payment. Service tokens back the stale-rate fallback.
     inboundRateId: { type: String },

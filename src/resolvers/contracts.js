@@ -437,10 +437,61 @@ const Mutation = {
           "Unauthorized: Contract does not belong to this member"
         );
       }
-      if (e.message === contractErrors.BAD_TRANSITION) {
-        throw new UserInputError(e.message);
+      if (
+        e.message === contractErrors.BAD_TRANSITION ||
+        e.message === contractErrors.OUTBOUND_LABEL_NOT_READY ||
+        e.message === contractErrors.MISSING_SHIPPING_ADDRESS
+      ) {
+        throw new UserInputError(
+          e.message === contractErrors.OUTBOUND_LABEL_NOT_READY
+            ? "Return label is not ready yet — retry label generation first"
+            : e.message
+        );
       }
       throw new Error(e);
+    }
+  }),
+  retryOutboundLabel: requireAuth(async (parent, args, ctx, info) => {
+    try {
+      return await contractService.retryOutboundLabel(args.contractId, ctx);
+    } catch (e) {
+      if (e.message === contractErrors.CONTRACT_NOT_FOUND) {
+        throw new UserInputError("Contract not found");
+      }
+      if (e.message === contractErrors.UNAUTHORIZED) {
+        throw new ForbiddenError(
+          "Unauthorized: Contract does not belong to this member"
+        );
+      }
+      if (
+        e.message === contractErrors.OUTBOUND_LABEL_NOT_READY ||
+        e.message === contractErrors.OUTBOUND_LABEL_IN_PROGRESS ||
+        e.message === contractErrors.MISSING_SHIPPING_ADDRESS
+      ) {
+        throw new UserInputError(e.message);
+      }
+      throw new Error(e.message || e);
+    }
+  }),
+  updateContractReturnAddress: requireAdmin(async (parent, args, ctx, info) => {
+    try {
+      const adminActor = `admin:${ctx.userId || "unknown"}`;
+      return await contractService.updateReturnShipTo(
+        args.contractId,
+        args.data,
+        adminActor
+      );
+    } catch (e) {
+      if (e.message === contractErrors.CONTRACT_NOT_FOUND) {
+        throw new UserInputError("Contract not found");
+      }
+      if (
+        e.message === contractErrors.RETURN_ADDRESS_LOCKED ||
+        e.message === contractErrors.INVALID_RETURN_ADDRESS
+      ) {
+        throw new UserInputError(e.message);
+      }
+      throw new Error(e.message || e);
     }
   }),
   uploadReturnPackagingPhotos: requireMember(async (parent, args, ctx, info) => {

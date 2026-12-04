@@ -218,6 +218,46 @@ describe("Contract Transitions & Cancellation Flow (Feature #10)", () => {
       );
     });
 
+    test("deducts actual purchased label cost instead of the estimated roundtrip fee", async () => {
+      const mockContract = {
+        _id: "c201",
+        clientId: "u1",
+        memberId: "m1",
+        status: contractStatus.readyToShip,
+        stripePaymentIntentId: "pi_paid_124",
+        proposedPrice: 200,
+        shippingFee: 30,
+        insuranceFee: 10,
+        taxFee: 15,
+        labelCostActual: 17.35,
+        inboundLabelUrl: "https://label.test/inbound.pdf",
+        outboundLabelUrl: "https://label.test/outbound.pdf",
+      };
+
+      contractRepository.findByIdForParty.mockResolvedValue(mockContract);
+      contractRepository.findById.mockResolvedValue(mockContract);
+      contractRepository.updateById.mockResolvedValue({ ...mockContract, status: contractStatus.canceled });
+      chatRepository.findPendingProposals.mockResolvedValue([]);
+      stripeService.getPaymentIntentDetails.mockResolvedValue({
+        amountTotalCents: 25500,
+        feeCents: 989,
+      });
+      stripeService.refundContractPayment.mockResolvedValue({ id: "re_124" });
+
+      await contractService.cancelContract("c201", "Changed mind", {
+        role: "client",
+        dbUser: { _id: "u1" },
+      });
+
+      // $255.00 paid - $17.35 actual labels - $9.89 Stripe fee = $227.76
+      expect(stripeService.refundContractPayment).toHaveBeenCalledWith({
+        paymentIntentId: "pi_paid_124",
+        amountCents: 22776,
+        reason: "requested_by_customer",
+        contractId: "c201",
+      });
+    });
+
     test("member cannot cancel at READY_TO_SHIP and receives CANCEL_NOT_ALLOWED", async () => {
       const mockContract = {
         _id: "c202",
