@@ -1,4 +1,12 @@
+import mongoose from "mongoose";
 import ContractModel from "../models/Contract.model";
+
+// Aggregation pipelines do NOT cast query values, so string ids must be
+// converted explicitly or `$in` silently matches nothing.
+const toObjectIds = (ids) =>
+  (Array.isArray(ids) ? ids : [])
+    .filter((id) => mongoose.isValidObjectId(id))
+    .map((id) => new mongoose.Types.ObjectId(id));
 
 export const contractRepository = {
   async findAll(filter = {}) {
@@ -53,6 +61,44 @@ export const contractRepository = {
 
   async updateById(id, updates, options = {}) {
     return await ContractModel.findByIdAndUpdate(id, updates, options);
+  },
+
+  /**
+   * Atomic compare-and-set: applies `updates` only while the contract is
+   * still in `expectedStatus`. Returns null when the status moved underneath
+   * the caller (e.g. a concurrent dispute resolution).
+   */
+  async updateIfStatus(id, expectedStatus, updates, options = {}) {
+    return await ContractModel.findOneAndUpdate(
+      { _id: id, status: expectedStatus },
+      updates,
+      { new: true, ...options }
+    );
+  },
+
+  /**
+   * Atomic pre-Stripe claim: acquires an exclusive in-flight resolution lock
+   * while the contract is still in `expectedStatus`. Prevents competing
+   * dispute rulings from both executing Stripe refunds/transfers.
+   */
+  async claimForResolution(id, expectedStatus = "UNDER_MANUAL_REVIEW") {
+    return await ContractModel.findOneAndUpdate(
+      {
+        _id: id,
+        status: expectedStatus,
+        disputeResolutionInProgress: { $ne: true },
+      },
+      { $set: { disputeResolutionInProgress: true } },
+      { new: true }
+    );
+  },
+
+  async releaseResolutionClaim(id) {
+    return await ContractModel.findByIdAndUpdate(
+      id,
+      { $set: { disputeResolutionInProgress: false } },
+      { new: true }
+    );
   },
 
   /**
@@ -125,6 +171,29 @@ export const contractRepository = {
    */
   async findFlagged() {
     return await ContractModel.find({ status: "UNDER_MANUAL_REVIEW" });
+  },
+
+  // Prior-dispute counts per party (contracts with a DISPUTE_OPENED timeline
+  // entry). Batched via aggregation — call once per queue load, not per row.
+  // Returns { [partyIdString]: count }.
+  async countDisputedByClients(clientIds) {
+    const ids = toObjectIds(clientIds);
+    if (!ids.length) return {};
+    const rows = await ContractModel.aggregate([
+      { $match: { clientId: { $in: ids }, "timeline.event": "DISPUTE_OPENED" } },
+      { $group: { _id: "$clientId", count: { $sum: 1 } } },
+    ]);
+    return Object.fromEntries((rows || []).map((r) => [String(r._id), r.count]));
+  },
+
+  async countDisputedByMembers(memberIds) {
+    const ids = toObjectIds(memberIds);
+    if (!ids.length) return {};
+    const rows = await ContractModel.aggregate([
+      { $match: { memberId: { $in: ids }, "timeline.event": "DISPUTE_OPENED" } },
+      { $group: { _id: "$memberId", count: { $sum: 1 } } },
+    ]);
+    return Object.fromEntries((rows || []).map((r) => [String(r._id), r.count]));
   },
 
   /**

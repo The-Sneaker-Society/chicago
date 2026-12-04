@@ -12,8 +12,35 @@ import { trackingState } from "./shipping.constants.js";
  */
 
 const transition = async (contract, toStatus, event) => {
-  if (!contract || contract.status === contractStatus.canceled || contract.status === toStatus) {
-    return; // idempotent — duplicate webhook deliveries or canceled contracts are no-ops
+  if (
+    !contract ||
+    contract.status === contractStatus.canceled ||
+    contract.status === contractStatus.completed ||
+    contract.status === toStatus
+  ) {
+    return; // idempotent — duplicate deliveries, canceled and completed contracts are no-ops
+  }
+  if (contract.status === contractStatus.underManualReview) {
+    // The contract is frozen for an admin ruling: carrier scans must never
+    // overwrite the UNDER_MANUAL_REVIEW status. Record the scan for the audit
+    // trail only (once per event, so redeliveries don't spam the timeline).
+    const timeline = contract.timeline || [];
+    const last = timeline[timeline.length - 1];
+    console.log(
+      `[SHIPPING_HOOK] ${event} scan on ${contract.orderRef || contract._id} ignored for status (UNDER_MANUAL_REVIEW)`
+    );
+    if (!last || last.event !== event) {
+      await contractRepository.updateById(contract._id, {
+        $push: {
+          timeline: {
+            event,
+            date: new Date(),
+            reason: "Carrier scan recorded while under manual review",
+          },
+        },
+      });
+    }
+    return;
   }
   await contractRepository.updateById(contract._id, {
     status: toStatus,
@@ -42,6 +69,29 @@ const applyTrackUpdate = async (contract, leg, rawStatus) => {
       // or UNDER_MANUAL_REVIEW is a no-op (never regress status out of a
       // terminal/frozen queue), and payoutEligibleAt is only ever set when
       // absent so retries can never reset the 72h clock.
+      if (contract.status === contractStatus.completed) {
+        return;
+      }
+      if (contract.status === contractStatus.underManualReview) {
+        // Frozen for review: never open the 72h window or touch status /
+        // payoutEligibleAt. Just note the carrier delivery once.
+        const alreadyNoted = (contract.timeline || []).some(
+          (t) => t.event === contractEvent.returnDelivered
+        );
+        if (contract.payoutEligibleAt || alreadyNoted) {
+          return;
+        }
+        await contractRepository.updateById(contract._id, {
+          $push: {
+            timeline: {
+              event: contractEvent.returnDelivered,
+              date: new Date(),
+              reason: "Carrier delivery recorded while under manual review",
+            },
+          },
+        });
+        return;
+      }
       if (contract.status !== contractStatus.returnShipped) {
         return;
       }

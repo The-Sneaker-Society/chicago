@@ -2,8 +2,12 @@ import { clerkClient } from "@clerk/express";
 import { userRepository } from "../../users/user.repository";
 import { memberRepository } from "../../members/member.repository";
 
+// Clerk's express middleware exposes `req.auth` as a function (v5+); older
+// builds and the dev-impersonation shim use a plain object. Accept both.
+export const getRequestAuth = (req) => (typeof req?.auth === "function" ? req.auth() : req?.auth);
+
 export const clearkAuthorizeUser = async ({ req }) => {
-  const { auth } = req;
+  const auth = getRequestAuth(req);
 
   if (!auth || !auth.userId) {
     throw new Error("Unauthorized");
@@ -26,7 +30,7 @@ export const clearkAuthorizeUser = async ({ req }) => {
   // "admin" is honored from publicMetadata ONLY: unsafeMetadata is
   // client-writable, so accepting admin from it would allow self-escalation.
   if (clerkUser.publicMetadata?.role === "admin") {
-    return { userId: auth.userId, role: "admin", dbUser: null };
+    return { userId: auth.userId, role: "admin", dbUser: null, isBanned: false };
   }
   if (clerkUser.unsafeMetadata?.role === "admin") {
     throw new Error("User role is missing in publicMetadata.");
@@ -48,12 +52,13 @@ export const clearkAuthorizeUser = async ({ req }) => {
   // Fail-closed downstream: requireMember/requireClient still demand dbUser,
   // and getContractsForContext returns [] without one (never all contracts).
   if (!dbUser) {
-    return { userId: auth.userId, role, dbUser: null };
+    return { userId: auth.userId, role, dbUser: null, isBanned: false };
   }
 
   return {
     userId: auth.userId,
     role,
     dbUser,
+    isBanned: Boolean(dbUser && (dbUser.isActive === false || dbUser.deletedAt)),
   };
 };

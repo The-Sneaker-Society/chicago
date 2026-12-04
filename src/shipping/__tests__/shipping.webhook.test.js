@@ -2,7 +2,7 @@ import { handleShippoWebhook } from "../shipping.webhook.js";
 import { shippingService } from "../shipping.service.js";
 import { shippingRepository } from "../shipping.repository.js";
 import { contractRepository } from "../../contracts/contract.repository.js";
-import { contractStatus } from "../../contracts/contract.constants.js";
+import { contractStatus, contractEvent } from "../../contracts/contract.constants.js";
 
 jest.mock("../shipping.service.js");
 jest.mock("../shipping.repository.js");
@@ -129,5 +129,173 @@ describe("handleShippoWebhook cancellation guards", () => {
       "c_return",
       expect.objectContaining({ status: contractStatus.deliveredToUser })
     );
+  });
+});
+
+describe("handleShippoWebhook manual-review / completed guards", () => {
+  let res;
+  let logSpy;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    contractRepository.updateById.mockResolvedValue({});
+    res = { status: jest.fn().mockReturnThis(), send: jest.fn(), sendStatus: jest.fn() };
+    logSpy = jest.spyOn(console, "log").mockImplementation(() => {});
+  });
+  afterEach(() => logSpy.mockRestore());
+
+  const track = async (contract, leg, normalized) => {
+    shippingService.verifyShippoEvent.mockReturnValue({
+      event: "track_updated",
+      data: { tracking_number: "TRK", tracking_status: { status: "X" } },
+    });
+    shippingRepository.findByTrackingNumber.mockResolvedValue({ contract, leg });
+    shippingService.normalizeTrackingStatus.mockReturnValue(normalized);
+    await handleShippoWebhook({ body: {} }, res);
+    expect(res.sendStatus).toHaveBeenCalledWith(200);
+  };
+
+  describe("transition(): inbound/return transit scans", () => {
+    it("never overwrites UNDER_MANUAL_REVIEW status; records the scan on the timeline once", async () => {
+      await track(
+        { _id: "c1", status: contractStatus.underManualReview, timeline: [] },
+        "inbound",
+        "in_transit"
+      );
+      expect(contractRepository.updateById).toHaveBeenCalledTimes(1);
+      const [id, update] = contractRepository.updateById.mock.calls[0];
+      expect(id).toBe("c1");
+      expect(update).not.toHaveProperty("status");
+      expect(update).not.toHaveProperty("payoutEligibleAt");
+      expect(update.$push.timeline).toEqual({
+        event: contractEvent.inboundShipped,
+        date: expect.any(Date),
+        reason: "Carrier scan recorded while under manual review",
+      });
+    });
+
+    it("covers inbound delivered and return shipped while frozen", async () => {
+      await track({ _id: "c1", status: contractStatus.underManualReview, timeline: [] }, "inbound", "delivered");
+      expect(contractRepository.updateById.mock.calls[0][1].$push.timeline.event).toBe(
+        contractEvent.inboundDelivered
+      );
+      contractRepository.updateById.mockClear();
+      await track({ _id: "c1", status: contractStatus.underManualReview, timeline: [] }, "outbound", "pre_transit");
+      const update = contractRepository.updateById.mock.calls[0][1];
+      expect(update).not.toHaveProperty("status");
+      expect(update.$push.timeline.event).toBe(contractEvent.returnShipped);
+    });
+
+    it("does not duplicate the timeline entry when the last entry is already that event", async () => {
+      await track(
+        {
+          _id: "c1",
+          status: contractStatus.underManualReview,
+          timeline: [{ event: contractEvent.disputeOpened }, { event: contractEvent.inboundShipped }],
+        },
+        "inbound",
+        "in_transit"
+      );
+      expect(contractRepository.updateById).not.toHaveBeenCalled();
+    });
+
+    it("records again when the same event is not the LAST timeline entry", async () => {
+      await track(
+        {
+          _id: "c1",
+          status: contractStatus.underManualReview,
+          timeline: [{ event: contractEvent.inboundShipped }, { event: contractEvent.disputeOpened }],
+        },
+        "inbound",
+        "in_transit"
+      );
+      expect(contractRepository.updateById).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["inbound", "in_transit"],
+      ["inbound", "delivered"],
+      ["outbound", "in_transit"],
+      ["outbound", "pre_transit"],
+      ["outbound", "delivered"],
+    ])("COMPLETED contracts are a full no-op (%s %s)", async (leg, state) => {
+      await track({ _id: "c1", status: contractStatus.completed, timeline: [] }, leg, state);
+      expect(contractRepository.updateById).not.toHaveBeenCalled();
+    });
+
+    it("still advances normal in-flight contracts", async () => {
+      await track({ _id: "c1", status: contractStatus.readyToShip, timeline: [] }, "inbound", "in_transit");
+      expect(contractRepository.updateById).toHaveBeenCalledWith(
+        "c1",
+        expect.objectContaining({ status: contractStatus.inboundShipped })
+      );
+    });
+  });
+
+  describe("outbound delivered", () => {
+    it("UNDER_MANUAL_REVIEW without a prior delivery records RETURN_DELIVERED only (no status / payoutEligibleAt)", async () => {
+      await track(
+        { _id: "c1", status: contractStatus.underManualReview, timeline: [{ event: contractEvent.disputeOpened }] },
+        "outbound",
+        "delivered"
+      );
+      expect(contractRepository.updateById).toHaveBeenCalledTimes(1);
+      const update = contractRepository.updateById.mock.calls[0][1];
+      expect(update).not.toHaveProperty("status");
+      expect(update).not.toHaveProperty("payoutEligibleAt");
+      expect(update.$push.timeline).toEqual({
+        event: contractEvent.returnDelivered,
+        date: expect.any(Date),
+        reason: "Carrier delivery recorded while under manual review",
+      });
+    });
+
+    it("is a no-op when payoutEligibleAt is already set", async () => {
+      await track(
+        { _id: "c1", status: contractStatus.underManualReview, payoutEligibleAt: new Date(), timeline: [] },
+        "outbound",
+        "delivered"
+      );
+      expect(contractRepository.updateById).not.toHaveBeenCalled();
+    });
+
+    it("is a no-op when RETURN_DELIVERED is already on the timeline (redelivery)", async () => {
+      await track(
+        {
+          _id: "c1",
+          status: contractStatus.underManualReview,
+          timeline: [{ event: contractEvent.returnDelivered }],
+        },
+        "outbound",
+        "delivered"
+      );
+      expect(contractRepository.updateById).not.toHaveBeenCalled();
+    });
+
+    it("tolerates a missing timeline on a frozen contract", async () => {
+      await track({ _id: "c1", status: contractStatus.underManualReview }, "outbound", "delivered");
+      expect(contractRepository.updateById).toHaveBeenCalledTimes(1);
+    });
+
+    it("COMPLETED is a no-op even without payoutEligibleAt", async () => {
+      await track({ _id: "c1", status: contractStatus.completed }, "outbound", "delivered");
+      expect(contractRepository.updateById).not.toHaveBeenCalled();
+    });
+
+    it("RETURN_SHIPPED still opens the 72h window exactly once", async () => {
+      await track({ _id: "c1", status: contractStatus.returnShipped }, "outbound", "delivered");
+      const update = contractRepository.updateById.mock.calls[0][1];
+      expect(update.status).toBe(contractStatus.deliveredToUser);
+      expect(update.payoutEligibleAt).toBeInstanceOf(Date);
+      expect(update.$push.timeline.$each.map((e) => e.event)).toEqual([
+        contractEvent.returnDelivered,
+        contractEvent.reviewWindowOpened,
+      ]);
+    });
+
+    it("other statuses (e.g. DELIVERED_TO_USER) remain no-ops", async () => {
+      await track({ _id: "c1", status: contractStatus.deliveredToUser }, "outbound", "delivered");
+      expect(contractRepository.updateById).not.toHaveBeenCalled();
+    });
   });
 });

@@ -6,11 +6,11 @@ import http from "http";
 import typeDefs from "./models/schema/index";
 import resolvers from "./resolvers";
 import connectDb from "./config/db";
-import { clearkAuthorizeUser } from "./utils/auth/auth";
+import { clearkAuthorizeUser, getRequestAuth } from "./utils/auth/auth";
 import { makeExecutableSchema } from "@graphql-tools/schema";
 import { WebSocketServer } from "ws";
 import { useServer } from "graphql-ws/lib/use/ws";
-import { clerkMiddleware, requireAuth } from "@clerk/express";
+import { clerkMiddleware } from "@clerk/express";
 import redis from "./config/redis";
 import { handleStripeWebhook } from "./stripe/stripeWebhookHandler";
 import { handleShippoWebhook } from "./shipping/shipping.webhook";
@@ -52,16 +52,34 @@ async function startApolloServer() {
     }),
   );
 
-  app.use(clerkMiddleware());
+  const clerk = clerkMiddleware({ enableHandshake: false });
+  app.use((req, res, next) =>
+    clerk(req, res, (err) => {
+      if (err) {
+        console.error("Clerk middleware error:", err.message);
+        return res.status(401).json({ errors: [{ message: "Unauthorized" }] });
+      }
+      next();
+    })
+  );
 
-  // DEV: allow impersonation via header or env for local testing only
-  if (process.env.NODE_ENV !== 'production') {
+  // DEV: allow impersonation via header or env for local testing only.
+  // Opt-in (ALLOW_DEV_IMPERSONATION=true) AND never in production, so a stray
+  // x-dev-user-id header can't hijack a session on a misconfigured deploy.
+  if (
+    process.env.NODE_ENV !== "production" &&
+    process.env.ALLOW_DEV_IMPERSONATION === "true"
+  ) {
     app.use((req, res, next) => {
-      const devUser = req.headers['x-dev-user-id'] || process.env.DEV_USER_ID;
+      const devUser = req.headers["x-dev-user-id"] || process.env.DEV_USER_ID;
       if (devUser) {
-        req.auth = req.auth || {};
-        req.auth.userId = devUser;
-        req.auth.sessionId = req.auth.sessionId || 'dev-session';
+        // clerkMiddleware makes req.auth a function; keep both call styles working.
+        const devAuth = {
+          ...(getRequestAuth(req) || {}),
+          userId: devUser,
+          sessionId: getRequestAuth(req)?.sessionId || "dev-session",
+        };
+        req.auth = Object.assign(() => devAuth, devAuth);
       }
       next();
     });
@@ -71,7 +89,10 @@ async function startApolloServer() {
     if (req.path === "/webhook" || req.path.startsWith("/webhook/")) {
       return next();
     }
-    return requireAuth()(req, res, next);
+    if (!getRequestAuth(req)?.userId) {
+      return res.status(401).json({ errors: [{ message: "Unauthorized" }] });
+    }
+    next();
   });
 
   app.get("/", (req, res) => {
