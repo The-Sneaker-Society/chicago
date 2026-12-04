@@ -330,6 +330,7 @@ const contractTypeDefs = gql`
     taxFee: Float!
     payoutAmount: Float!
     platformFee: Float!
+    refundedAmount: Float!
     actualLabelCost: Float!
     actualInsurancePremium: Float!
     estimatedStripeFee: Float!

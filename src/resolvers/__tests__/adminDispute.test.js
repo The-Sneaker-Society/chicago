@@ -458,4 +458,56 @@ describe("computeContractPnL math logic", () => {
     expect(pnl.netPlatformProfit).toBe(21.16);
     expect(pnl.netPlatformMarginPercent).toBe(8.9);
   });
+
+  test("reflects realized negative P&L after a split / return-for-refund dispute resolution", () => {
+    const contract = {
+      proposedPrice: 175,
+      price: null,
+      status: "CANCELED",
+      payoutStatus: "paid",
+      shippingFee: 24.5,
+      insuranceFee: 16.5,
+      taxFee: 14.0,
+      labelCostActual: 22.8,
+      payoutAmount: 25.0,
+      platformFee: 0,
+      refundedAmount: 165.7,
+    };
+
+    const pnl = computeContractPnL(contract);
+
+    expect(pnl.grossCollected).toBe(230.0);
+    expect(pnl.refundedAmount).toBe(165.7);
+    expect(pnl.payoutAmount).toBe(25.0);
+    expect(pnl.salesTaxRemittance).toBe(0);
+    expect(pnl.estimatedStripeFee).toBe(6.97);
+    // Outflows: 25.00 + 165.70 + 22.80 + 16.50 + 6.97 + 0 = 236.97
+    expect(pnl.totalOutflows).toBe(236.97);
+    expect(pnl.netPlatformProfit).toBe(-6.97);
+    expect(pnl.netPlatformMarginPercent).toBe(-3.0);
+  });
+
+  test("derives full customer refund and zero payout on ADMIN_RULED_FOR_USER", () => {
+    const contract = {
+      proposedPrice: 100,
+      status: "CANCELED",
+      payoutStatus: "canceled",
+      shippingFee: 20,
+      insuranceFee: 0,
+      taxFee: 8,
+      labelCostActual: 18,
+      payoutAmount: 85,
+      timeline: [{ event: "ADMIN_RULED_FOR_USER", date: new Date() }],
+    };
+
+    const pnl = computeContractPnL(contract);
+
+    expect(pnl.grossCollected).toBe(128);
+    expect(pnl.refundedAmount).toBe(128);
+    expect(pnl.payoutAmount).toBe(0);
+    expect(pnl.salesTaxRemittance).toBe(0);
+    // Sunk labels ($18) + Stripe fee ($4.01) = -$22.01 loss
+    expect(pnl.estimatedStripeFee).toBe(4.01);
+    expect(pnl.netPlatformProfit).toBe(-22.01);
+  });
 });
