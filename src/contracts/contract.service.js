@@ -366,9 +366,11 @@ export const contractService = {
     contracts.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
 
     // Calculate portfolio-wide metrics across all contracts
-    // Realized metrics only: unpaid negotiation-stage contracts have no
-    // captured money and canceled ones were refunded, so neither belongs in
-    // volume/payout/profit. Status counts below still span every contract.
+    // Realized metrics only: unpaid negotiation-stage contracts (and unpaid
+    // pre-payment cancels) have no captured money, so they are excluded.
+    // Paid canceled/refunded contracts still contributed net GMV, payouts and
+    // platform profit, so include them. Status counts below still span every
+    // contract.
     const UNPAID_STATUSES = new Set([
       contractStatus.pendingReview,
       contractStatus.priceProposed,
@@ -383,8 +385,20 @@ export const contractService = {
 
     for (const c of contracts) {
       const pnl = computeContractPnL(c);
-      if (pnl && !UNPAID_STATUSES.has(c.status) && c.status !== contractStatus.canceled) {
-        totalVolume += pnl.grossCollected;
+      const isPaidCanceled =
+        c.status === contractStatus.canceled &&
+        (c.paymentStatus === "paid" ||
+          Boolean(c.stripePaymentIntentId) ||
+          Number(c.refundedAmount || 0) > 0 ||
+          (pnl?.refundedAmount || 0) > 0 ||
+          c.payoutStatus === payoutStatus.paid ||
+          c.payoutStatus === payoutStatus.canceled);
+      if (
+        pnl &&
+        !UNPAID_STATUSES.has(c.status) &&
+        (c.status !== contractStatus.canceled || isPaidCanceled)
+      ) {
+        totalVolume += Math.max(0, pnl.grossCollected - (pnl.refundedAmount || 0));
         totalPayouts += pnl.payoutAmount;
         totalNetProfit += pnl.netPlatformProfit;
       }

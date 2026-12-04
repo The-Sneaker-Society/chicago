@@ -525,6 +525,41 @@ describe("getAdminContracts", () => {
     const everything = await contractService.getAdminContracts({ status: "ALL" });
     expect(everything.total).toBe(7);
   });
+
+  test("paid canceled contracts add net GMV/payout/profit; unpaid pre-payment cancels stay excluded", async () => {
+    const unpaidCanceled = make(contractStatus.canceled);
+    // Split/return-for-refund resolution: $230 gross, $165.70 refunded,
+    // $25 payout, -$6.97 realized net profit.
+    const paidCanceled = {
+      _id: "paid-cancel",
+      status: contractStatus.canceled,
+      payoutStatus: payoutStatus.paid,
+      proposedPrice: 175,
+      price: null,
+      shippingFee: 24.5,
+      insuranceFee: 16.5,
+      taxFee: 14.0,
+      labelCostActual: 22.8,
+      payoutAmount: 25.0,
+      platformFee: 0,
+      refundedAmount: 165.7,
+      createdAt: new Date("2026-01-01"),
+    };
+
+    contractRepository.findAll.mockResolvedValue([unpaidCanceled]);
+    const unpaidOnly = await contractService.getAdminContracts({});
+    expect(unpaidOnly.metrics.totalVolume).toBe(0);
+    expect(unpaidOnly.metrics.totalPayouts).toBe(0);
+    expect(unpaidOnly.metrics.totalNetProfit).toBe(0);
+
+    contractRepository.findAll.mockResolvedValue([unpaidCanceled, paidCanceled]);
+    const { metrics } = await contractService.getAdminContracts({});
+    // Net GMV after refunds: 230.00 - 165.70 = 64.30
+    expect(metrics.totalVolume).toBe(64.3);
+    expect(metrics.totalPayouts).toBe(25.0);
+    expect(metrics.totalNetProfit).toBe(-6.97);
+    expect(metrics.inFlightCount).toBe(0);
+  });
 });
 
 describe("writeOffMemberDebt & memberLedgerEntries", () => {
