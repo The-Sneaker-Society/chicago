@@ -50,6 +50,7 @@ import {
   changeOrderStatus,
   CHANGE_ORDER_MIN_AMOUNT,
   CHANGE_ORDER_ELIGIBLE_STATUSES,
+  outboundLabelStatus,
 } from "./contract.constants.js";
 
 // Mongo status value -> camelCase response key, derived so it can never
@@ -139,6 +140,8 @@ const PUBLIC_TIMELINE_NOTES = Object.freeze({
   [contractEvent.changeOrderExpired]: "Change order expired",
   [contractEvent.changeOrderLatePaymentRefunded]:
     "Late change order payment automatically refunded",
+  [contractEvent.returnAddressUpdated]: "Return shipping address updated",
+  [contractEvent.outboundLabelFailed]: "Return shipping label delayed",
 });
 
 const isRedactedTimelineEvent = (eventName = "") =>
@@ -1023,6 +1026,36 @@ export const contractService = {
       "supplementalServiceTotal",
       "baseCapturedCents",
       "baseRefundedCents",
+      "declaredMarketValue",
+      "shippingFee",
+      "insuranceFee",
+      "insuranceDeclined",
+      "signatureRequired",
+      "shippingPreset",
+      "shippingSpeed",
+      "shippingCarrier",
+      "inboundRateId",
+      "outboundRateId",
+      "inboundServiceToken",
+      "outboundServiceToken",
+      "inboundShipmentId",
+      "inboundTransactionId",
+      "inboundLabelUrl",
+      "inboundTracking",
+      "outboundShipmentId",
+      "outboundTransactionId",
+      "outboundLabelUrl",
+      "outboundTracking",
+      "outboundLabelStatus",
+      "outboundLabelError",
+      "outboundLabelAttemptedAt",
+      "returnShipTo",
+      "returnShipToUpdatedAt",
+      "returnShipToUpdatedBy",
+      "labelCostActual",
+      "insurancePremiumActual",
+      "addressSnapshot",
+      "addressMismatch",
     ];
     const cleanData = { ...data };
     for (const key of DENYLIST) {
@@ -1606,7 +1639,12 @@ export const contractService = {
     }
 
     const allowed = [contractStatus.readyForReturn];
-    if (isAdmin) allowed.push(contractStatus.returnShipped);
+    if (isAdmin) {
+      allowed.push(
+        contractStatus.returnShipped,
+        contractStatus.awaitingReturnForRefund
+      );
+    }
     if (!allowed.includes(contract.status)) {
       throw new Error(contractErrors.OUTBOUND_LABEL_NOT_READY);
     }
@@ -1641,15 +1679,24 @@ export const contractService = {
       return false;
     }
 
+    // Once Shippo has minted a paid label, NEVER reset outboundLabelStatus to
+    // FAILED — a retry would purchase a duplicate label. Log full transaction
+    // identifiers for manual reconciliation instead.
     try {
       await shippingRepository.saveLabels(contractId, "outbound", label);
     } catch (err) {
-      await shippingRepository.markOutboundLabelFailed(contractId, err.message);
+      console.error(
+        `[OUTBOUND_LABEL_PERSIST_FAIL] contract ${contractId}: ${err.message} ` +
+          `txn=${label.transactionId} shipment=${label.shipmentId} ` +
+          `tracking=${label.trackingNumber} url=${label.labelUrl}`
+      );
       throw err;
     }
 
     // Post-save bookkeeping is best-effort: the label already exists, so a
-    // timeline/premium write failure must never trigger a retry purchase.
+    // timeline write failure must never trigger a retry purchase.
+    // Note: actual postage and insurancePremium are already atomically $inc'd
+    // by shippingRepository.saveLabels on both inbound and outbound legs.
     try {
       if (label.serviceFallback) {
         await shippingRepository.pushTimeline(
@@ -1660,17 +1707,6 @@ export const contractService = {
             actor: "system",
           }
         );
-      }
-      const extraPremium = Number(label.insurancePremium) || 0;
-      if (extraPremium > 0) {
-        const basePremium =
-          Number(claimed.insurancePremiumActual) > 0
-            ? Number(claimed.insurancePremiumActual)
-            : Number(claimed.insuranceFee) || 0;
-        await contractRepository.updateById(contractId, {
-          insurancePremiumActual:
-            Math.round((basePremium + extraPremium) * 100) / 100,
-        });
       }
     } catch (err) {
       console.log(
@@ -1718,7 +1754,8 @@ export const contractService = {
     if (
       contract.outboundLabelUrl ||
       contract.outboundTransactionId ||
-      contract.outboundShipmentId
+      contract.outboundShipmentId ||
+      contract.outboundLabelStatus === outboundLabelStatus.purchasing
     ) {
       throw new Error(contractErrors.RETURN_ADDRESS_LOCKED);
     }
@@ -1735,6 +1772,8 @@ export const contractService = {
 
     const clean = (value) =>
       typeof value === "string" ? value.trim() : "";
+    const rawCountry = clean(input.country);
+    const normalizedCountry = (rawCountry || "US").toUpperCase();
     const address = {
       name: clean(input.name) || null,
       street1: clean(input.street1),
@@ -1742,7 +1781,7 @@ export const contractService = {
       city: clean(input.city),
       state: clean(input.state),
       zip: clean(input.zip),
-      country: clean(input.country) || "US",
+      country: normalizedCountry,
       phone: clean(input.phone) || null,
       email: clean(input.email) || null,
     };
@@ -1750,16 +1789,20 @@ export const contractService = {
       !address.street1 ||
       !address.city ||
       !address.state ||
-      !address.zip
+      !address.zip ||
+      !/^[A-Z]{2}$/.test(address.country)
     ) {
       throw new Error(contractErrors.INVALID_RETURN_ADDRESS);
     }
 
-    await shippingRepository.saveReturnShipTo(
+    const saved = await shippingRepository.saveReturnShipTo(
       contractId,
       address,
       adminActor
     );
+    if (!saved) {
+      throw new Error(contractErrors.RETURN_ADDRESS_LOCKED);
+    }
     return true;
   },
 
@@ -3103,6 +3146,20 @@ export const contractService = {
       );
       if (!updated) {
         throw new Error(contractErrors.DISPUTE_NOT_OPEN);
+      }
+      // Best-effort deferred outbound label mint when a return-for-refund is
+      // approved before READY_FOR_RETURN. Never rolls back the ruling; admins
+      // can retry from the contract detail page if Shippo is unavailable.
+      try {
+        await this.ensureOutboundLabel(contract._id, {
+          actor: adminActor || "admin",
+          isAdmin: true,
+          throwOnError: false,
+        });
+      } catch (labelErr) {
+        console.log(
+          `[RETURN_FOR_REFUND_LABEL_DEFERRED] contract ${contract._id}: ${labelErr.message}`
+        );
       }
       return true;
     } catch (err) {

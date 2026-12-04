@@ -943,6 +943,20 @@ const Contract = {
     if (ctx?.role !== "admin") return null;
     return contractService.computeContractPnL(parent);
   },
+  // Return destination override contains client street address, phone, and
+  // email — redact from counterparty members just like Contract.client.
+  returnShipTo(parent, args, ctx) {
+    if (!parent?.returnShipTo) return null;
+    const isAdmin = ctx?.role === "admin";
+    const isOwningClient =
+      ctx?.role === "client" &&
+      Boolean(ctx?.dbUser?._id && parent?.clientId) &&
+      String(ctx.dbUser._id) === String(parent.clientId);
+    if (isAdmin || isOwningClient) {
+      return parent.returnShipTo;
+    }
+    return null;
+  },
   // Pending return-for-refund ruling contains admin memos & ban flags — admin-only.
   pendingResolution(parent, args, ctx) {
     if (ctx?.role !== "admin") return null;

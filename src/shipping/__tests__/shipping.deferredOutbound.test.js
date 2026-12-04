@@ -92,7 +92,7 @@ beforeEach(() => {
 });
 
 describe("deferred outbound label", () => {
-  test("insurance includes paid change orders only and clamps outbound at the cap", () => {
+  test("insurance includes paid change orders only, throws at checkout, and clamps deferred outbound at the cap", () => {
     const c = contract({
       declaredMarketValue: insuranceMaxAmount + 100,
       price: 1500,
@@ -103,7 +103,13 @@ describe("deferred outbound label", () => {
       ],
     });
 
-    const outbound = shippingService.insuranceAmountFor(c, "outbound");
+    expect(() => shippingService.insuranceAmountFor(c, "outbound")).toThrow(
+      contractErrors.INSURANCE_OVER_MAX
+    );
+
+    const outbound = shippingService.insuranceAmountFor(c, "outbound", {
+      clamp: true,
+    });
     expect(outbound.amount).toBe(String(insuranceMaxAmount));
 
     expect(() => shippingService.insuranceAmountFor(c, "inbound")).toThrow(

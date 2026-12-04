@@ -74,8 +74,23 @@ export const shippingRepository = {
       update.outboundLabelError = null;
     }
     const cost = Number(label?.amount || 0);
-    if (cost > 0) {
-      update.$inc = { labelCostActual: cost };
+    const ins = Number(label?.insurancePremium || 0);
+    const inc = {};
+    if (cost > 0) inc.labelCostActual = cost;
+    if (ins > 0) inc.insurancePremiumActual = ins;
+    if (Object.keys(inc).length) {
+      update.$inc = inc;
+    }
+    if (prefix === "outbound") {
+      return await ContractModel.findOneAndUpdate(
+        {
+          _id: contractId,
+          outboundTransactionId: null,
+          outboundLabelUrl: null,
+        },
+        update,
+        { new: true }
+      );
     }
     return await ContractModel.findByIdAndUpdate(contractId, update);
   },
@@ -98,7 +113,11 @@ export const shippingRepository = {
           { outboundLabelStatus: { $exists: false } },
           {
             outboundLabelStatus: outboundLabelStatus.purchasing,
-            outboundLabelAttemptedAt: { $lt: staleBefore },
+            $or: [
+              { outboundLabelAttemptedAt: { $lt: staleBefore } },
+              { outboundLabelAttemptedAt: null },
+              { outboundLabelAttemptedAt: { $exists: false } },
+            ],
           },
         ],
       },
@@ -150,8 +169,14 @@ export const shippingRepository = {
    * inbound evidence snapshot and locked by the service once a label exists.
    */
   async saveReturnShipTo(contractId, address, actor) {
-    return await ContractModel.findByIdAndUpdate(
-      contractId,
+    return await ContractModel.findOneAndUpdate(
+      {
+        _id: contractId,
+        outboundLabelUrl: null,
+        outboundTransactionId: null,
+        outboundShipmentId: null,
+        outboundLabelStatus: { $ne: outboundLabelStatus.purchasing },
+      },
       {
         $set: {
           returnShipTo: address,

@@ -45,7 +45,7 @@ describe("deferred outbound label lifecycle", () => {
     contractRepository.updateById.mockResolvedValue({});
   });
 
-  test("mints once, stores the label, and adds only the outbound premium delta", async () => {
+  test("mints once, stores the label with insurancePremium, and does not overwrite insurancePremiumActual", async () => {
     const contract = baseContract();
     contractRepository.findById
       .mockResolvedValueOnce(contract)
@@ -55,6 +55,7 @@ describe("deferred outbound label lifecycle", () => {
       shipmentId: "shp_1",
       transactionId: "txn_1",
       labelUrl: "https://label.test/return.pdf",
+      amount: 11.5,
       insurancePremium: 3.5,
     });
 
@@ -66,11 +67,51 @@ describe("deferred outbound label lifecycle", () => {
     expect(shippingRepository.saveLabels).toHaveBeenCalledWith(
       "c1",
       "outbound",
-      expect.objectContaining({ transactionId: "txn_1" })
+      expect.objectContaining({
+        transactionId: "txn_1",
+        amount: 11.5,
+        insurancePremium: 3.5,
+      })
     );
-    expect(contractRepository.updateById).toHaveBeenCalledWith("c1", {
-      insurancePremiumActual: 7.5,
+    expect(contractRepository.updateById).not.toHaveBeenCalled();
+  });
+
+  test("does NOT mark FAILED if saveLabels fails after Shippo already minted a label", async () => {
+    const contract = baseContract();
+    contractRepository.findById.mockResolvedValue(contract);
+    shippingRepository.claimOutboundLabel.mockResolvedValue(contract);
+    shippingService.createOutboundLabel.mockResolvedValue({
+      shipmentId: "shp_2",
+      transactionId: "txn_2",
+      trackingNumber: "TRK2",
+      labelUrl: "https://label.test/return2.pdf",
     });
+    shippingRepository.saveLabels.mockRejectedValue(new Error("db timeout"));
+
+    await expect(
+      contractService.ensureOutboundLabel("c1", { actor: "member" })
+    ).rejects.toThrow("db timeout");
+
+    expect(shippingRepository.markOutboundLabelFailed).not.toHaveBeenCalled();
+  });
+
+  test("admin can retry outbound label in AWAITING_RETURN_FOR_REFUND", async () => {
+    const contract = baseContract({ status: contractStatus.awaitingReturnForRefund });
+    contractRepository.findById.mockResolvedValue(contract);
+    shippingRepository.claimOutboundLabel.mockResolvedValue(contract);
+    shippingService.createOutboundLabel.mockResolvedValue({
+      transactionId: "txn_rfr",
+      labelUrl: "https://label.test/rfr.pdf",
+    });
+
+    await expect(
+      contractService.retryOutboundLabel("c1", { role: "admin", userId: "admin_1" })
+    ).resolves.toBe(true);
+    expect(shippingRepository.saveLabels).toHaveBeenCalledWith(
+      "c1",
+      "outbound",
+      expect.objectContaining({ transactionId: "txn_rfr" })
+    );
   });
 
   test("does not purchase when the label already exists", async () => {
