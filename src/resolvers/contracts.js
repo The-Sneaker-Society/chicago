@@ -165,6 +165,12 @@ const Mutation = {
       if (e.message === contractErrors.SERVICE_MENU_ITEM_INACTIVE) {
         throw new UserInputError("Service menu item is inactive");
       }
+      if (e.message === contractErrors.MEMBER_INACTIVE) {
+        throw new UserInputError("Restorer account is currently inactive");
+      }
+      if (e.message === contractErrors.ACCOUNT_SUSPENDED) {
+        throw new ForbiddenError("Account has been suspended");
+      }
       throw new Error(e);
     }
   }),
@@ -235,6 +241,12 @@ const Mutation = {
       if (e.message === contractErrors.MEMBER_STRIPE_NOT_CONNECTED) {
         throw new Error("Member is not connected to Stripe");
       }
+      if (e.message === contractErrors.MEMBER_INACTIVE) {
+        throw new UserInputError("Restorer account is currently inactive");
+      }
+      if (e.message === contractErrors.ACCOUNT_SUSPENDED) {
+        throw new ForbiddenError("Account has been suspended");
+      }
       if (
         e.message === contractErrors.INVALID_SHIPPING_PRESET ||
         e.message === contractErrors.INVALID_SHIPPING_SPEED
@@ -283,6 +295,12 @@ const Mutation = {
       }
       if (e.message === contractErrors.MEMBER_STRIPE_NOT_CONNECTED) {
         throw new Error("Member is not connected to Stripe");
+      }
+      if (e.message === contractErrors.MEMBER_INACTIVE) {
+        throw new UserInputError("Restorer account is currently inactive");
+      }
+      if (e.message === contractErrors.ACCOUNT_SUSPENDED) {
+        throw new ForbiddenError("Account has been suspended");
       }
       if (
         e.message === contractErrors.PAYOUT_SETTLEMENT_FAILED ||
@@ -490,6 +508,12 @@ const Mutation = {
       if (e.message === contractErrors.MEMBER_STRIPE_NOT_CONNECTED) {
         throw new Error("Member is not connected to Stripe");
       }
+      if (e.message === contractErrors.MEMBER_INACTIVE) {
+        throw new UserInputError("Restorer account is currently inactive");
+      }
+      if (e.message === contractErrors.ACCOUNT_SUSPENDED) {
+        throw new ForbiddenError("Account has been suspended");
+      }
       throw new Error(e);
     }
   }),
@@ -629,7 +653,10 @@ const Mutation = {
 };
 
 const Contract = {
-  pnl(parent) {
+  // Platform P&L (margins, Stripe fees, payout math) is admin-only data —
+  // parties on a contract must never see what the platform earns.
+  pnl(parent, args, ctx) {
+    if (ctx?.role !== "admin") return null;
     return contractService.computeContractPnL(parent);
   },
   async member(parent, args, ctx, info) {

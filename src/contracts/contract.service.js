@@ -69,6 +69,29 @@ const buildShoeProductName = (shoeDetails) => {
   return `Sneaker Society - ${shoeLabel}`;
 };
 
+// Latest entry for an event by timestamp (ties → later array index). A
+// re-flagged contract carries several DISPUTE_OPENED entries; the queue must
+// show the open dispute, not the first one ever recorded. Entries without a
+// valid date only win if no dated entry exists.
+const findLatestTimelineEvent = (timeline = [], eventName) => {
+  let best = null;
+  let bestTime = -Infinity;
+  let lastUndated = null;
+  for (const entry of timeline || []) {
+    if (entry?.event !== eventName) continue;
+    const time = entry.date ? new Date(entry.date).getTime() : NaN;
+    if (!Number.isFinite(time)) {
+      lastUndated = entry;
+      continue;
+    }
+    if (time >= bestTime) {
+      best = entry;
+      bestTime = time;
+    }
+  }
+  return best || lastUndated;
+};
+
 export const contractService = {
   async getContractsForContext(dbUser, role) {
     if (!dbUser && role !== "admin") {
@@ -91,6 +114,14 @@ export const contractService = {
     contracts.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
 
     // Calculate portfolio-wide metrics across all contracts
+    // Realized metrics only: unpaid negotiation-stage contracts have no
+    // captured money and canceled ones were refunded, so neither belongs in
+    // volume/payout/profit. Status counts below still span every contract.
+    const UNPAID_STATUSES = new Set([
+      contractStatus.pendingReview,
+      contractStatus.priceProposed,
+      contractStatus.awaitingPayment,
+    ]);
     let totalVolume = 0;
     let totalPayouts = 0;
     let totalNetProfit = 0;
@@ -100,14 +131,14 @@ export const contractService = {
 
     for (const c of contracts) {
       const pnl = computeContractPnL(c);
-      if (pnl) {
+      if (pnl && !UNPAID_STATUSES.has(c.status) && c.status !== contractStatus.canceled) {
         totalVolume += pnl.grossCollected;
         totalPayouts += pnl.payoutAmount;
         totalNetProfit += pnl.netPlatformProfit;
       }
-      if (c.status === "COMPLETED") completedCount += 1;
-      else if (c.status === "UNDER_MANUAL_REVIEW") disputeCount += 1;
-      else if (c.status !== "CANCELED") inFlightCount += 1;
+      if (c.status === contractStatus.completed) completedCount += 1;
+      else if (c.status === contractStatus.underManualReview) disputeCount += 1;
+      else if (c.status !== contractStatus.canceled) inFlightCount += 1;
     }
 
     totalVolume = Math.round(totalVolume * 100) / 100;
@@ -118,7 +149,15 @@ export const contractService = {
       : 0;
 
     // Filter by status if requested
-    if (status && status !== "ALL") {
+    if (status === "IN_FLIGHT") {
+      // Mirrors metrics.inFlightCount so the card count matches the list.
+      contracts = contracts.filter(
+        (c) =>
+          c.status !== contractStatus.completed &&
+          c.status !== contractStatus.underManualReview &&
+          c.status !== contractStatus.canceled
+      );
+    } else if (status && status !== "ALL") {
       contracts = contracts.filter((c) => c.status === status);
     }
 
@@ -174,11 +213,18 @@ export const contractService = {
    * are indistinguishable (CONTRACT_NOT_FOUND). Admins can inspect any ref.
    */
   async getContractByOrderRef(orderRef, requesterDbId, isAdmin = false) {
-    const contract = isAdmin
+    let contract = isAdmin
       ? await contractRepository.findByOrderRef(orderRef)
       : requesterDbId
       ? await contractRepository.findByOrderRefForParty(orderRef, requesterDbId)
       : null;
+    if (!contract && orderRef && mongoose.Types.ObjectId.isValid(orderRef)) {
+      contract = isAdmin
+        ? await contractRepository.findById(orderRef)
+        : requesterDbId
+        ? await contractRepository.findByIdForParty(orderRef, requesterDbId)
+        : null;
+    }
     if (!contract) {
       throw new Error(contractErrors.CONTRACT_NOT_FOUND);
     }
@@ -240,6 +286,15 @@ export const contractService = {
     const member = await memberRepository.findById(memberId);
     if (!member) {
       throw new Error(contractErrors.MEMBER_NOT_FOUND);
+    }
+    // Suspended accounts (admin bans set isActive:false + deletedAt) can't
+    // enter new contracts. Strict checks so partially-populated docs pass.
+    if (member.isActive === false || member.deletedAt) {
+      throw new Error(contractErrors.MEMBER_INACTIVE);
+    }
+    const client = await userRepository.findById(clientId);
+    if (client && (client.isActive === false || client.deletedAt)) {
+      throw new Error(contractErrors.ACCOUNT_SUSPENDED);
     }
 
     // Validate service-menu snapshot server-side: only trust canonical name/price
@@ -521,6 +576,9 @@ export const contractService = {
     }
 
     const member = await memberRepository.findById(contract.memberId);
+    if (member && (member.isActive === false || member.deletedAt)) {
+      throw new Error(contractErrors.MEMBER_INACTIVE);
+    }
     if (!member?.stripeConnectAccountId) {
       throw new Error(contractErrors.MEMBER_STRIPE_NOT_CONNECTED);
     }
@@ -636,6 +694,7 @@ export const contractService = {
       "payoutAmount",
       "platformFee",
       "taxFee",
+      "disputeResolutionInProgress",
     ];
     const cleanData = { ...data };
     for (const key of DENYLIST) {
@@ -810,18 +869,35 @@ export const contractService = {
     if (!entry) {
       throw new Error(ledgerErrors.ENTRY_NOT_FOUND);
     }
-    await memberLedgerRepository.writeOff(entryId);
+    // Only live debt can be forgiven: re-writing-off a settled entry would
+    // erase a record of money actually collected.
+    if (entry.status !== ledgerEntryStatus.outstanding) {
+      throw new Error(ledgerErrors.ENTRY_NOT_OUTSTANDING);
+    }
+    // Conditional write — null means a concurrent settle/write-off won the race.
+    const writtenOff = await memberLedgerRepository.writeOff(entryId);
+    if (!writtenOff) {
+      throw new Error(ledgerErrors.ENTRY_NOT_OUTSTANDING);
+    }
+    // What was actually forgiven is the unsettled remainder from the post-write doc,
+    // not a stale pre-write snapshot.
+    const finalAmountCents = Number(writtenOff.amountCents ?? entry.amountCents) || 0;
+    const finalSettledCents = Number(writtenOff.settledCents ?? entry.settledCents) || 0;
+    const remainingCents = Math.max(0, finalAmountCents - finalSettledCents);
     try {
-      const origin = entry.orderRef
-        ? await contractRepository.findByOrderRef(entry.orderRef)
+      let origin = entry.contractId
+        ? await contractRepository.findById(entry.contractId)
         : null;
+      if (!origin && entry.orderRef) {
+        origin = await contractRepository.findByOrderRef(entry.orderRef);
+      }
       if (origin) {
         await contractRepository.updateById(origin._id, {
           $push: {
             timeline: {
-              event: contractEvent.payoutWithheldForDebt,
+              event: contractEvent.debtWrittenOff,
               date: new Date(),
-              reason: `Member debt written off: $${(Number(entry.amountCents) / 100).toFixed(2)} (${reason || "no reason given"})`,
+              reason: `Member debt written off: $${(remainingCents / 100).toFixed(2)} (${reason || "no reason given"})`,
               actor: adminActor || "admin",
             },
           },
@@ -899,21 +975,44 @@ export const contractService = {
     return applied;
   },
 
-  // Post-transfer persistence (settlements + contract update). Money has
+  // Post-transfer persistence (contract update + ledger settlements). Money has
   // already moved when this runs: on failure we log the transfer id and throw
   // PAYOUT_SETTLEMENT_FAILED (never silently) so an admin reconciles instead
   // of retrying blindly. True atomicity needs replica-set transactions (follow-up).
-  async settleAndMarkPaid({ plan, contractId, update, payingOrderRef, adminActor, transferId }) {
+  // When expectedStatus is given, the contract CAS runs BEFORE commitDebtSettlement
+  // so a lost dispute race never mutates member ledger entries.
+  async settleAndMarkPaid({ plan, contractId, update, payingOrderRef, adminActor, transferId, expectedStatus }) {
     let applied = [];
     try {
-      applied = await this.commitDebtSettlement(plan);
-      await contractRepository.updateById(contractId, update);
+      if (expectedStatus) {
+        const updated = await contractRepository.updateIfStatus(contractId, expectedStatus, update);
+        if (!updated) {
+          throw new Error(contractErrors.DISPUTE_NOT_OPEN);
+        }
+        applied = await this.commitDebtSettlement(plan);
+      } else {
+        applied = await this.commitDebtSettlement(plan);
+        await contractRepository.updateById(contractId, update);
+      }
     } catch (e) {
-      if (e?.message === contractErrors.LEDGER_CONCURRENT_MODIFICATION) throw e;
-      console.error(
-        `[PAYOUT_SETTLEMENT] transfer ${transferId || "none"} moved money but persistence failed:`,
-        e?.message || e
-      );
+      if (transferId || applied.length > 0) {
+        console.error(
+          `[PAYOUT_SETTLEMENT] contract ${contractId} transfer ${transferId || "none"} appliedEntries=[${applied.map((a) => a.entryId).join(",")}] persistence failed:`,
+          e?.message || e
+        );
+      }
+      if (
+        e?.message === contractErrors.LEDGER_CONCURRENT_MODIFICATION ||
+        e?.message === contractErrors.DISPUTE_NOT_OPEN
+      ) {
+        throw e;
+      }
+      if (!transferId && applied.length === 0) {
+        console.error(
+          `[PAYOUT_SETTLEMENT] transfer none moved money but persistence failed:`,
+          e?.message || e
+        );
+      }
       throw new Error(
         `${contractErrors.PAYOUT_SETTLEMENT_FAILED}: transfer ${transferId || "none"} moved money but the ledger/contract update did not persist — reconcile before retrying (cause: ${e?.message || e})`
       );
@@ -1230,7 +1329,17 @@ export const contractService = {
    * Central state machine transition method.
    * Validates allowed transitions via assertTransition.
    */
-  async transitionTo(contractId, toStatus, { isAdmin = false, timelinePayload = {}, extraUpdates = {} } = {}) {
+  async transitionTo(
+    contractId,
+    toStatus,
+    {
+      isAdmin = false,
+      timelinePayload = {},
+      extraUpdates = {},
+      expectedStatus = null,
+      conflictError = contractErrors.BAD_TRANSITION,
+    } = {}
+  ) {
     const contract = await contractRepository.findById(contractId);
     if (!contract) {
       throw new Error(contractErrors.CONTRACT_NOT_FOUND);
@@ -1248,6 +1357,14 @@ export const contractService = {
           ...(typeof timelinePayload.refundCents === "number" ? { refundCents: timelinePayload.refundCents } : {}),
         },
       };
+    }
+    if (expectedStatus) {
+      // Atomic compare-and-set: lose the race → the expected state is gone.
+      const updated = await contractRepository.updateIfStatus(contractId, expectedStatus, update);
+      if (!updated) {
+        throw new Error(conflictError);
+      }
+      return updated;
     }
     return await contractRepository.updateById(contractId, update, { new: true });
   },
@@ -1425,14 +1542,12 @@ export const contractService = {
         const memberName = member
           ? `${member.firstName || ""} ${member.lastName || ""}`.trim() || member.businessName || "Unknown"
           : "Unknown";
-        const price = Number(c.price || 0);
+        const price = Number(c.price ?? c.proposedPrice ?? 0);
         const declared = Number(c.declaredMarketValue || 0);
         const ratio = price > 0 ? declared / price : declared;
         const severityScore = Math.round((ratio * 10 + declared) * 10) / 10;
 
-        const disputeTimeline = (c.timeline || []).find(
-          (t) => t.event === contractEvent.disputeOpened
-        );
+        const disputeTimeline = findLatestTimelineEvent(c.timeline, contractEvent.disputeOpened);
         const disputeOpenedAt = disputeTimeline?.date ? new Date(disputeTimeline.date).toISOString() : null;
 
         return {
@@ -1473,7 +1588,11 @@ export const contractService = {
     if (!orderRef) {
       throw new Error(contractErrors.CONTRACT_NOT_FOUND);
     }
-    const contract = await contractRepository.findByOrderRef(orderRef);
+    let contract = await contractRepository.findByOrderRef(orderRef);
+    // Legacy contracts without an orderRef are linked by their _id.
+    if (!contract && mongoose.Types.ObjectId.isValid(orderRef)) {
+      contract = await contractRepository.findById(orderRef);
+    }
     if (!contract) {
       throw new Error(contractErrors.CONTRACT_NOT_FOUND);
     }
@@ -1510,39 +1629,72 @@ export const contractService = {
       throw new Error(contractErrors.DISPUTE_NOT_OPEN);
     }
 
-    if (contract.stripePaymentIntentId) {
-      await refundContractPayment({
-        paymentIntentId: contract.stripePaymentIntentId,
-        reason: "dispute_resolved_customer",
-        contractId: contract._id,
-        idempotencyKey: `dispute_refund_user_${contract._id}`,
-      });
+    const claimed = await contractRepository.claimForResolution(
+      contract._id,
+      contractStatus.underManualReview
+    );
+    if (!claimed) {
+      throw new Error(contractErrors.DISPUTE_NOT_OPEN);
     }
 
-    const now = new Date();
-    await contractRepository.updateById(contract._id, {
-      status: contractStatus.canceled,
-      payoutStatus: payoutStatus.canceled,
-      preDisputeStatus: null,
-      preDisputePayoutStatus: null,
-      $push: {
-        timeline: {
-          $each: [
-            {
-              event: contractEvent.adminRuledForUser,
-              date: now,
-              reason: reason || "Admin ruled in favor of customer",
-              actor: adminActor || "admin",
-            },
-            {
-              event: contractEvent.disputeResolved,
-              date: now,
-              actor: adminActor || "admin",
-            },
-          ],
+    let moneyMoved = false;
+    let refund = null;
+    try {
+      if (contract.stripePaymentIntentId) {
+        refund = await refundContractPayment({
+          paymentIntentId: contract.stripePaymentIntentId,
+          // Stripe's `reason` is a fixed enum; our own outcome goes in metadata.
+          reason: "requested_by_customer",
+          metadata: {
+            disputeOutcome: "dispute_resolved_customer",
+            ...(reason ? { adminReason: String(reason).slice(0, 500) } : {}),
+          },
+          contractId: contract._id,
+          idempotencyKey: `dispute_refund_user_${contract._id}`,
+        });
+        moneyMoved = true;
+      }
+
+      const now = new Date();
+      const resolved = await contractRepository.updateIfStatus(contract._id, contractStatus.underManualReview, {
+        status: contractStatus.canceled,
+        payoutStatus: payoutStatus.canceled,
+        preDisputeStatus: null,
+        preDisputePayoutStatus: null,
+        disputeResolutionInProgress: false,
+        $push: {
+          timeline: {
+            $each: [
+              {
+                event: contractEvent.adminRuledForUser,
+                date: now,
+                reason: reason || "Admin ruled in favor of customer",
+                actor: adminActor || "admin",
+              },
+              {
+                event: contractEvent.disputeResolved,
+                date: now,
+                actor: adminActor || "admin",
+              },
+            ],
+          },
         },
-      },
-    });
+      });
+      if (!resolved) {
+        // Another admin resolved/dismissed the dispute between our read and write.
+        throw new Error(contractErrors.DISPUTE_NOT_OPEN);
+      }
+    } catch (err) {
+      if (!moneyMoved) {
+        await contractRepository.releaseResolutionClaim(contract._id).catch(() => {});
+      } else {
+        console.error(
+          `[DISPUTE_SETTLEMENT] contract ${contract._id} refund=${refund?.id || "none"} moved money before persistence failure:`,
+          err?.message || err
+        );
+      }
+      throw err;
+    }
 
     if (banMember && contract.memberId) {
       await memberRepository.updateById(contract.memberId, {
@@ -1580,57 +1732,82 @@ export const contractService = {
       throw new Error(contractErrors.INVALID_PAYOUT_AMOUNT);
     }
     const { netCents, plan } = await this.planDebtNetting(contract.memberId, amountCents);
+
+    const claimed = await contractRepository.claimForResolution(
+      contract._id,
+      contractStatus.underManualReview
+    );
+    if (!claimed) {
+      throw new Error(contractErrors.DISPUTE_NOT_OPEN);
+    }
+
+    let moneyMoved = false;
     let transfer = null;
-    if (netCents > 0) {
-      transfer = await releasePayoutToMember(
-        member.stripeConnectAccountId,
-        netCents,
-        contractId.toString()
-      );
-    }
-    const now = new Date();
-    const withheldCents = amountCents - netCents;
-    const resolutionEvents = [
-      {
-        event: contractEvent.adminRuledForMember,
-        date: now,
-        reason: reason || "Admin ruled in favor of restorer",
-        actor: adminActor || "admin",
-      },
-      {
-        event: contractEvent.disputeResolved,
-        date: now,
-        actor: adminActor || "admin",
-      },
-    ];
-    if (withheldCents > 0) {
-      resolutionEvents.push({
-        event: contractEvent.payoutWithheldForDebt,
-        date: now,
-        reason: `Withheld $${(withheldCents / 100).toFixed(2)} of $${(amountCents / 100).toFixed(2)} payout against member debt`,
-        actor: adminActor || "admin",
-      });
-    }
-    await this.settleAndMarkPaid({
-      plan,
-      contractId: contract._id,
-      update: {
-        status: contractStatus.completed,
-        payoutStatus: payoutStatus.paid,
-        preDisputeStatus: null,
-        preDisputePayoutStatus: null,
-        ...(transfer?.id ? { stripeTransferId: transfer.id } : {}),
-        paidAt: now,
-        $push: {
-          timeline: {
-            $each: resolutionEvents,
+    try {
+      if (netCents > 0) {
+        transfer = await releasePayoutToMember(
+          member.stripeConnectAccountId,
+          netCents,
+          contractId.toString()
+        );
+        moneyMoved = true;
+      }
+      const now = new Date();
+      const withheldCents = amountCents - netCents;
+      const resolutionEvents = [
+        {
+          event: contractEvent.adminRuledForMember,
+          date: now,
+          reason: reason || "Admin ruled in favor of restorer",
+          actor: adminActor || "admin",
+        },
+        {
+          event: contractEvent.disputeResolved,
+          date: now,
+          actor: adminActor || "admin",
+        },
+      ];
+      if (withheldCents > 0) {
+        resolutionEvents.push({
+          event: contractEvent.payoutWithheldForDebt,
+          date: now,
+          reason: `Withheld $${(withheldCents / 100).toFixed(2)} of $${(amountCents / 100).toFixed(2)} payout against member debt`,
+          actor: adminActor || "admin",
+        });
+      }
+      await this.settleAndMarkPaid({
+        plan,
+        contractId: contract._id,
+        update: {
+          status: contractStatus.completed,
+          payoutStatus: payoutStatus.paid,
+          preDisputeStatus: null,
+          preDisputePayoutStatus: null,
+          disputeResolutionInProgress: false,
+          ...(transfer?.id ? { stripeTransferId: transfer.id } : {}),
+          paidAt: now,
+          $push: {
+            timeline: {
+              $each: resolutionEvents,
+            },
           },
         },
-      },
-      payingOrderRef: contract.orderRef || contractId.toString(),
-      adminActor,
-      transferId: transfer?.id,
-    });
+        payingOrderRef: contract.orderRef || contractId.toString(),
+        adminActor,
+        transferId: transfer?.id,
+        expectedStatus: contractStatus.underManualReview,
+      });
+    } catch (err) {
+      if (!moneyMoved) {
+        await contractRepository.releaseResolutionClaim(contract._id).catch(() => {});
+      } else {
+        console.error(
+          `[DISPUTE_SETTLEMENT] contract ${contract._id} transfer=${transfer?.id || "none"} moved money before persistence failure:`,
+          err?.message || err
+        );
+      }
+      throw err;
+    }
 
     if (banUser && contract.clientId) {
       await userRepository.updateUserById(contract.clientId, {
@@ -1662,104 +1839,143 @@ export const contractService = {
     }
 
     const totalCapturedDollars =
-      (contract.price || 0) +
-      (contract.shippingFee || 0) +
-      (contract.insuranceFee || 0) +
-      (contract.taxFee || 0);
+      Number(contract.price ?? contract.proposedPrice ?? 0) +
+      Number(contract.shippingFee || 0) +
+      Number(contract.insuranceFee || 0) +
+      Number(contract.taxFee || 0);
     const totalCapturedCents = Math.round(totalCapturedDollars * 100);
 
+    // Integer cents only: NaN/float/negative inputs must never reach Stripe.
     if (
+      !Number.isInteger(refundCents) ||
+      !Number.isInteger(payoutCents) ||
       refundCents < 0 ||
       payoutCents < 0 ||
+      !Number.isFinite(totalCapturedCents) ||
       refundCents + payoutCents > totalCapturedCents
     ) {
       throw new Error(contractErrors.INVALID_SPLIT_AMOUNT);
     }
 
-    if (refundCents > 0 && contract.stripePaymentIntentId) {
-      await refundContractPayment({
-        paymentIntentId: contract.stripePaymentIntentId,
-        amountCents: refundCents,
-        reason: "dispute_inconclusive",
-        contractId: contract._id,
-        idempotencyKey: `dispute_refund_split_${contract._id}_${refundCents}`,
-      });
-    }
-
-    let transfer = null;
+    // Validate everything that can fail BEFORE any money moves: a refund
+    // issued and then a failed payout precondition would leave an orphaned
+    // refund against a still-open dispute.
+    let member = null;
     let nettingPlan = [];
     let netPayoutCents = payoutCents;
     if (payoutCents > 0) {
-      const member = await memberRepository.findById(contract.memberId);
+      member = await memberRepository.findById(contract.memberId);
       if (!member?.stripeConnectAccountId) {
         throw new Error(contractErrors.MEMBER_STRIPE_NOT_CONNECTED);
       }
       const netting = await this.planDebtNetting(contract.memberId, payoutCents);
       netPayoutCents = netting.netCents;
       nettingPlan = netting.plan;
-      if (netPayoutCents > 0) {
+    }
+
+    const claimed = await contractRepository.claimForResolution(
+      contract._id,
+      contractStatus.underManualReview
+    );
+    if (!claimed) {
+      throw new Error(contractErrors.DISPUTE_NOT_OPEN);
+    }
+
+    let moneyMoved = false;
+    let refund = null;
+    let transfer = null;
+    try {
+      if (refundCents > 0 && contract.stripePaymentIntentId) {
+        refund = await refundContractPayment({
+          paymentIntentId: contract.stripePaymentIntentId,
+          amountCents: refundCents,
+          reason: "requested_by_customer",
+          metadata: {
+            disputeOutcome: "dispute_inconclusive",
+            ...(reason ? { adminReason: String(reason).slice(0, 500) } : {}),
+          },
+          contractId: contract._id,
+          idempotencyKey: `dispute_refund_split_${contract._id}_${refundCents}`,
+        });
+        moneyMoved = true;
+      }
+
+      if (payoutCents > 0 && netPayoutCents > 0) {
         transfer = await releasePayoutToMember(
           member.stripeConnectAccountId,
           netPayoutCents,
           contractId.toString()
         );
+        moneyMoved = true;
       }
-    }
 
-    const now = new Date();
-    const extraUpdates = {
-      status: contractStatus.canceled,
-      payoutStatus: payoutCents > 0 ? payoutStatus.paid : payoutStatus.canceled,
-      preDisputeStatus: null,
-      preDisputePayoutStatus: null,
-    };
-    if (transfer?.id) {
-      extraUpdates.stripeTransferId = transfer.id;
-    }
-    if (payoutCents > 0) {
-      // paidAt marks adjudication even when the whole payout was withheld for debt
-      extraUpdates.paidAt = now;
-    }
+      const now = new Date();
+      const extraUpdates = {
+        status: contractStatus.canceled,
+        payoutStatus: payoutCents > 0 ? payoutStatus.paid : payoutStatus.canceled,
+        preDisputeStatus: null,
+        preDisputePayoutStatus: null,
+        disputeResolutionInProgress: false,
+      };
+      if (transfer?.id) {
+        extraUpdates.stripeTransferId = transfer.id;
+      }
+      if (payoutCents > 0) {
+        // paidAt marks adjudication even when the whole payout was withheld for debt
+        extraUpdates.paidAt = now;
+      }
 
-    const withheldCents = payoutCents - netPayoutCents;
-    const inconclusiveEvents = [
-      {
-        event: contractEvent.adminRuledInconclusive,
-        date: now,
-        reason: reason || "Admin resolved dispute inconclusive",
-        actor: adminActor || "admin",
-        refundCents,
-      },
-      {
-        event: contractEvent.disputeResolved,
-        date: now,
-        actor: adminActor || "admin",
-      },
-    ];
-    if (withheldCents > 0) {
-      inconclusiveEvents.push({
-        event: contractEvent.payoutWithheldForDebt,
-        date: now,
-        reason: `Withheld $${(withheldCents / 100).toFixed(2)} of $${(payoutCents / 100).toFixed(2)} payout against member debt`,
-        actor: adminActor || "admin",
-      });
-    }
+      const withheldCents = payoutCents - netPayoutCents;
+      const inconclusiveEvents = [
+        {
+          event: contractEvent.adminRuledInconclusive,
+          date: now,
+          reason: reason || "Admin resolved dispute inconclusive",
+          actor: adminActor || "admin",
+          refundCents,
+        },
+        {
+          event: contractEvent.disputeResolved,
+          date: now,
+          actor: adminActor || "admin",
+        },
+      ];
+      if (withheldCents > 0) {
+        inconclusiveEvents.push({
+          event: contractEvent.payoutWithheldForDebt,
+          date: now,
+          reason: `Withheld $${(withheldCents / 100).toFixed(2)} of $${(payoutCents / 100).toFixed(2)} payout against member debt`,
+          actor: adminActor || "admin",
+        });
+      }
 
-    await this.settleAndMarkPaid({
-      plan: nettingPlan,
-      contractId: contract._id,
-      update: {
-        ...extraUpdates,
-        $push: {
-          timeline: {
-            $each: inconclusiveEvents,
+      await this.settleAndMarkPaid({
+        plan: nettingPlan,
+        contractId: contract._id,
+        update: {
+          ...extraUpdates,
+          $push: {
+            timeline: {
+              $each: inconclusiveEvents,
+            },
           },
         },
-      },
-      payingOrderRef: contract.orderRef || contractId.toString(),
-      adminActor,
-      transferId: transfer?.id,
-    });
+        payingOrderRef: contract.orderRef || contractId.toString(),
+        adminActor,
+        transferId: transfer?.id,
+        expectedStatus: contractStatus.underManualReview,
+      });
+    } catch (err) {
+      if (!moneyMoved) {
+        await contractRepository.releaseResolutionClaim(contract._id).catch(() => {});
+      } else {
+        console.error(
+          `[DISPUTE_SETTLEMENT] contract ${contract._id} refund=${refund?.id || "none"} transfer=${transfer?.id || "none"} moved money before persistence failure:`,
+          err?.message || err
+        );
+      }
+      throw err;
+    }
 
     if (banBoth || banMember) {
       if (contract.memberId) {
@@ -1799,19 +2015,35 @@ export const contractService = {
     if (!target || !disputableStatuses.includes(target)) {
       throw new Error(contractErrors.RESUME_STATUS_UNKNOWN);
     }
-    const now = new Date();
-    await this.transitionTo(contractId, target, {
-      timelinePayload: {
-        event: contractEvent.disputeDismissed,
-        reason: reason || "Admin dismissed dispute — no action needed",
-        actor: adminActor || "admin",
-      },
-      extraUpdates: {
-        payoutStatus: contract.preDisputePayoutStatus || payoutStatus.pending,
-        preDisputeStatus: null,
-        preDisputePayoutStatus: null,
-      },
-    });
+
+    const claimed = await contractRepository.claimForResolution(
+      contract._id,
+      contractStatus.underManualReview
+    );
+    if (!claimed) {
+      throw new Error(contractErrors.DISPUTE_NOT_OPEN);
+    }
+
+    try {
+      await this.transitionTo(contractId, target, {
+        timelinePayload: {
+          event: contractEvent.disputeDismissed,
+          reason: reason || "Admin dismissed dispute — no action needed",
+          actor: adminActor || "admin",
+        },
+        extraUpdates: {
+          payoutStatus: contract.preDisputePayoutStatus || payoutStatus.pending,
+          preDisputeStatus: null,
+          preDisputePayoutStatus: null,
+          disputeResolutionInProgress: false,
+        },
+        expectedStatus: contractStatus.underManualReview,
+        conflictError: contractErrors.DISPUTE_NOT_OPEN,
+      });
+    } catch (err) {
+      await contractRepository.releaseResolutionClaim(contract._id).catch(() => {});
+      throw err;
+    }
 
     if (banMember && contract.memberId) {
       await memberRepository.updateById(contract.memberId, {

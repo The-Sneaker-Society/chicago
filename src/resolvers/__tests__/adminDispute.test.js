@@ -211,14 +211,25 @@ describe("Admin Dispute Dashboard & P&L (Feature 11)", () => {
   });
 
   describe("Contract Unit Economics & P&L Calculations", () => {
-    test("Contract.pnl field resolver calls computeContractPnL", () => {
+    test("Contract.pnl field resolver calls computeContractPnL for admins", () => {
       const mockContract = { id: "c1", price: 100 };
       const mockPnL = { grossCollected: 144.25, netPlatformProfit: 18.82 };
       contractService.computeContractPnL.mockReturnValue(mockPnL);
 
-      const result = contractResolvers.Contract.pnl(mockContract);
+      const result = contractResolvers.Contract.pnl(mockContract, null, adminCtx);
       expect(result).toEqual(mockPnL);
       expect(contractService.computeContractPnL).toHaveBeenCalledWith(mockContract);
+    });
+
+    test("Contract.pnl returns null for non-admin callers (platform P&L is admin-only)", () => {
+      const mockContract = { id: "c1", price: 100 };
+      contractService.computeContractPnL.mockReturnValue({ grossCollected: 1 });
+
+      expect(contractResolvers.Contract.pnl(mockContract, null, memberCtx)).toBeNull();
+      expect(contractResolvers.Contract.pnl(mockContract, null, clientCtx)).toBeNull();
+      expect(contractResolvers.Contract.pnl(mockContract, null, unauthCtx)).toBeNull();
+      expect(contractResolvers.Contract.pnl(mockContract, null, undefined)).toBeNull();
+      expect(contractService.computeContractPnL).not.toHaveBeenCalled();
     });
   });
 });

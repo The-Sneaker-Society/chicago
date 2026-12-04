@@ -63,6 +63,7 @@ export const contractEvent = Object.freeze({
   adminRuledInconclusive: "ADMIN_RULED_INCONCLUSIVE",
   returnShipmentChargedToMember: "RETURN_SHIPMENT_CHARGED_TO_MEMBER",
   payoutWithheldForDebt: "PAYOUT_WITHHELD_FOR_DEBT",
+  debtWrittenOff: "DEBT_WRITTEN_OFF",
 });
 
 // Backwards-compat alias — prefer contractEvent in new code
@@ -144,4 +145,6 @@ export const contractErrors = Object.freeze({
   INVALID_PAYOUT_AMOUNT: "INVALID_PAYOUT_AMOUNT",
   PAYOUT_SETTLEMENT_FAILED: "PAYOUT_SETTLEMENT_FAILED",
   LEDGER_CONCURRENT_MODIFICATION: "LEDGER_CONCURRENT_MODIFICATION",
+  ACCOUNT_SUSPENDED: "ACCOUNT_SUSPENDED",
+  MEMBER_INACTIVE: "MEMBER_INACTIVE",
 });

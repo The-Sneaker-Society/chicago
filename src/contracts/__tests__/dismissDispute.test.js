@@ -53,11 +53,13 @@ const flaggedContract = (overrides = {}) => ({
 describe("dismissDispute (false alarm)", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    contractRepository.claimForResolution.mockResolvedValue(flaggedContract());
+    contractRepository.releaseResolutionClaim.mockResolvedValue({});
   });
 
   test("restores stored status and payout, clears snapshot, notes timeline", async () => {
     contractRepository.findById.mockResolvedValue(flaggedContract());
-    contractRepository.updateById.mockResolvedValue({});
+    contractRepository.updateIfStatus.mockResolvedValue({});
 
     const result = await contractService.dismissDispute("c1", {
       reason: "No need — carrier scan shows delivered",
@@ -65,17 +67,17 @@ describe("dismissDispute (false alarm)", () => {
     });
 
     expect(result).toBe(true);
-    expect(contractRepository.updateById).toHaveBeenCalledWith(
+    expect(contractRepository.updateIfStatus).toHaveBeenCalledWith(
       "c1",
+      contractStatus.underManualReview,
       expect.objectContaining({
         status: contractStatus.inboundShipped,
         payoutStatus: payoutStatus.pending,
         preDisputeStatus: null,
         preDisputePayoutStatus: null,
-      }),
-      { new: true }
+      })
     );
-    const updateArg = contractRepository.updateById.mock.calls[0][1];
+    const updateArg = contractRepository.updateIfStatus.mock.calls[0][2];
     expect(updateArg.$push.timeline).toEqual(
       expect.objectContaining({
         event: contractEvent.disputeDismissed,
@@ -88,7 +90,7 @@ describe("dismissDispute (false alarm)", () => {
     contractRepository.findById.mockResolvedValue(
       flaggedContract({ preDisputeStatus: null, preDisputePayoutStatus: null })
     );
-    contractRepository.updateById.mockResolvedValue({});
+    contractRepository.updateIfStatus.mockResolvedValue({});
 
     await contractService.dismissDispute("c1", {
       resumeStatus: contractStatus.workInProgress,
@@ -96,13 +98,13 @@ describe("dismissDispute (false alarm)", () => {
       adminActor: "admin:123",
     });
 
-    expect(contractRepository.updateById).toHaveBeenCalledWith(
+    expect(contractRepository.updateIfStatus).toHaveBeenCalledWith(
       "c1",
+      contractStatus.underManualReview,
       expect.objectContaining({
         status: contractStatus.workInProgress,
         payoutStatus: payoutStatus.pending,
-      }),
-      { new: true }
+      })
     );
   });
 
@@ -130,7 +132,7 @@ describe("dismissDispute (false alarm)", () => {
 
   test("applies per-party bans", async () => {
     contractRepository.findById.mockResolvedValue(flaggedContract());
-    contractRepository.updateById.mockResolvedValue({});
+    contractRepository.updateIfStatus.mockResolvedValue({});
     memberRepository.updateById.mockResolvedValue({});
     userRepository.updateUserById.mockResolvedValue({});
 
@@ -143,6 +145,29 @@ describe("dismissDispute (false alarm)", () => {
       "u1",
       expect.objectContaining({ isActive: false })
     );
+  });
+
+  test("concurrent resolution: lost conditional update throws DISPUTE_NOT_OPEN and applies no bans", async () => {
+    contractRepository.findById.mockResolvedValue(flaggedContract());
+    contractRepository.updateIfStatus.mockResolvedValue(null);
+
+    await expect(
+      contractService.dismissDispute("c1", { banMember: true, banUser: true })
+    ).rejects.toThrow(contractErrors.DISPUTE_NOT_OPEN);
+    expect(contractRepository.releaseResolutionClaim).toHaveBeenCalledWith("c1");
+    expect(memberRepository.updateById).not.toHaveBeenCalled();
+    expect(userRepository.updateUserById).not.toHaveBeenCalled();
+  });
+
+  test("concurrent resolution: lost pre-claim throws DISPUTE_NOT_OPEN before transition", async () => {
+    contractRepository.findById.mockResolvedValue(flaggedContract());
+    contractRepository.claimForResolution.mockResolvedValue(null);
+
+    await expect(
+      contractService.dismissDispute("c1", { banMember: true, banUser: true })
+    ).rejects.toThrow(contractErrors.DISPUTE_NOT_OPEN);
+    expect(contractRepository.updateIfStatus).not.toHaveBeenCalled();
+    expect(memberRepository.updateById).not.toHaveBeenCalled();
   });
 
   test("flagContract snapshots pre-dispute state", async () => {

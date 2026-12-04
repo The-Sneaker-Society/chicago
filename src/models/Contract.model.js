@@ -122,6 +122,7 @@ const ContractSchema = new mongoose.Schema(
     // an admin-picked resume status.
     preDisputeStatus: { type: String, default: null },
     preDisputePayoutStatus: { type: String, default: null },
+    disputeResolutionInProgress: { type: Boolean, default: false },
     timeline: [
       {
         event: { type: String },

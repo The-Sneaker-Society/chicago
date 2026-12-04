@@ -43,7 +43,7 @@ export const memberLedgerRepository = {
   // on mismatch — callers must treat null as a concurrency abort, not a skip.
   async settleIfExpected(id, expectedSettled, settledCents) {
     return await MemberLedgerEntryModel.findOneAndUpdate(
-      { _id: id, settledCents: expectedSettled },
+      { _id: id, status: ledgerEntryStatus.outstanding, settledCents: expectedSettled },
       { settledCents, status: ledgerEntryStatus.settled },
       { new: true }
     );
@@ -51,7 +51,7 @@ export const memberLedgerRepository = {
 
   async partialIfExpected(id, expectedSettled, settledCents) {
     return await MemberLedgerEntryModel.findOneAndUpdate(
-      { _id: id, settledCents: expectedSettled },
+      { _id: id, status: ledgerEntryStatus.outstanding, settledCents: expectedSettled },
       { settledCents, status: ledgerEntryStatus.outstanding },
       { new: true }
     );
@@ -66,8 +66,10 @@ export const memberLedgerRepository = {
   },
 
   async writeOff(id) {
-    return await MemberLedgerEntryModel.findByIdAndUpdate(
-      id,
+    // Conditional on OUTSTANDING so a concurrent settle/write-off can't be
+    // clobbered; null means the entry was no longer outstanding.
+    return await MemberLedgerEntryModel.findOneAndUpdate(
+      { _id: id, status: ledgerEntryStatus.outstanding },
       { status: ledgerEntryStatus.writtenOff },
       { new: true, runValidators: true }
     );

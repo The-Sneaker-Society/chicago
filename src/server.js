@@ -6,7 +6,7 @@ import http from "http";
 import typeDefs from "./models/schema/index";
 import resolvers from "./resolvers";
 import connectDb from "./config/db";
-import { clearkAuthorizeUser } from "./utils/auth/auth";
+import { clearkAuthorizeUser, getRequestAuth } from "./utils/auth/auth";
 import { makeExecutableSchema } from "@graphql-tools/schema";
 import { WebSocketServer } from "ws";
 import { useServer } from "graphql-ws/lib/use/ws";
@@ -63,14 +63,23 @@ async function startApolloServer() {
     })
   );
 
-  // DEV: allow impersonation via header or env for local testing only
-  if (process.env.NODE_ENV !== 'production') {
+  // DEV: allow impersonation via header or env for local testing only.
+  // Opt-in (ALLOW_DEV_IMPERSONATION=true) AND never in production, so a stray
+  // x-dev-user-id header can't hijack a session on a misconfigured deploy.
+  if (
+    process.env.NODE_ENV !== "production" &&
+    process.env.ALLOW_DEV_IMPERSONATION === "true"
+  ) {
     app.use((req, res, next) => {
-      const devUser = req.headers['x-dev-user-id'] || process.env.DEV_USER_ID;
+      const devUser = req.headers["x-dev-user-id"] || process.env.DEV_USER_ID;
       if (devUser) {
-        req.auth = req.auth || {};
-        req.auth.userId = devUser;
-        req.auth.sessionId = req.auth.sessionId || 'dev-session';
+        // clerkMiddleware makes req.auth a function; keep both call styles working.
+        const devAuth = {
+          ...(getRequestAuth(req) || {}),
+          userId: devUser,
+          sessionId: getRequestAuth(req)?.sessionId || "dev-session",
+        };
+        req.auth = Object.assign(() => devAuth, devAuth);
       }
       next();
     });
@@ -80,7 +89,7 @@ async function startApolloServer() {
     if (req.path === "/webhook" || req.path.startsWith("/webhook/")) {
       return next();
     }
-    if (!req.auth()?.userId) {
+    if (!getRequestAuth(req)?.userId) {
       return res.status(401).json({ errors: [{ message: "Unauthorized" }] });
     }
     next();

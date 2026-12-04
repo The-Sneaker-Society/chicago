@@ -454,18 +454,39 @@ export const releasePayoutToMember = async (
  * Supports partial refund (e.g. subtracting label costs at READY_TO_SHIP).
  * Uses an idempotency key to prevent double refunds.
  */
+const VALID_STRIPE_REFUND_REASONS = new Set([
+  "requested_by_customer",
+  "duplicate",
+  "fraudulent",
+]);
+
 export const refundContractPayment = async ({
   paymentIntentId,
   amountCents,
   reason = "requested_by_customer",
   contractId,
   idempotencyKey,
+  metadata = {},
 }) => {
+  // Stripe only accepts three enum values for `reason`; anything else is
+  // rejected by the API *after* we've decided to move money, so fail early.
+  if (!VALID_STRIPE_REFUND_REASONS.has(reason)) {
+    throw new Error(`Invalid Stripe refund reason: ${reason}`);
+  }
   try {
+    const rawMetadata = {
+      ...(contractId ? { contractId: String(contractId) } : {}),
+      ...(metadata || {}),
+    };
+    const sanitizedMetadata = {};
+    for (const [key, val] of Object.entries(rawMetadata)) {
+      if (val === null || val === undefined) continue;
+      sanitizedMetadata[key] = String(val).slice(0, 500);
+    }
     const params = {
       payment_intent: paymentIntentId,
       reason,
-      metadata: { contractId: contractId ? contractId.toString() : undefined },
+      metadata: sanitizedMetadata,
     };
     if (amountCents !== undefined && amountCents !== null) {
       params.amount = amountCents;

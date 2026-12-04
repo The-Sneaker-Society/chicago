@@ -64,6 +64,44 @@ export const contractRepository = {
   },
 
   /**
+   * Atomic compare-and-set: applies `updates` only while the contract is
+   * still in `expectedStatus`. Returns null when the status moved underneath
+   * the caller (e.g. a concurrent dispute resolution).
+   */
+  async updateIfStatus(id, expectedStatus, updates, options = {}) {
+    return await ContractModel.findOneAndUpdate(
+      { _id: id, status: expectedStatus },
+      updates,
+      { new: true, ...options }
+    );
+  },
+
+  /**
+   * Atomic pre-Stripe claim: acquires an exclusive in-flight resolution lock
+   * while the contract is still in `expectedStatus`. Prevents competing
+   * dispute rulings from both executing Stripe refunds/transfers.
+   */
+  async claimForResolution(id, expectedStatus = "UNDER_MANUAL_REVIEW") {
+    return await ContractModel.findOneAndUpdate(
+      {
+        _id: id,
+        status: expectedStatus,
+        disputeResolutionInProgress: { $ne: true },
+      },
+      { $set: { disputeResolutionInProgress: true } },
+      { new: true }
+    );
+  },
+
+  async releaseResolutionClaim(id) {
+    return await ContractModel.findByIdAndUpdate(
+      id,
+      { $set: { disputeResolutionInProgress: false } },
+      { new: true }
+    );
+  },
+
+  /**
    * Persists a mutated document (used by flows that edit nested paths
    * directly on the loaded doc before saving).
    */
