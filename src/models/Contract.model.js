@@ -165,6 +165,7 @@ const ContractSchema = new mongoose.Schema(
     },
     payoutAmount: { type: Number },
     platformFee: { type: Number },
+    refundedAmount: { type: Number, default: 0 },
     labelCostActual: { type: Number, default: 0 },
     insurancePremiumActual: { type: Number, default: 0 },
     payoutEligibleAt: { type: Date },

@@ -978,6 +978,7 @@ export const contractService = {
       "paidAt",
       "payoutAmount",
       "platformFee",
+      "refundedAmount",
       "taxFee",
       "disputeResolutionInProgress",
       "pendingResolution",
@@ -2145,6 +2146,11 @@ export const contractService = {
     const extraUpdates = {};
     if (contract.stripePaymentIntentId) {
       extraUpdates.payoutStatus = payoutStatus.canceled;
+      extraUpdates.payoutAmount = 0;
+      extraUpdates.platformFee = 0;
+      if (refundCents > 0) {
+        extraUpdates.refundedAmount = Math.round(refundCents) / 100;
+      }
     }
 
     await this.transitionTo(contract._id, contractStatus.canceled, {
@@ -2320,10 +2326,21 @@ export const contractService = {
         });
       }
 
+      const fullCapturedCents = Math.round(
+        ((contract.price ?? contract.proposedPrice ?? 0) +
+          (contract.shippingFee || 0) +
+          (contract.insuranceFee || 0) +
+          (contract.taxFee || 0)) *
+          100
+      );
+
       const now = new Date();
       const resolved = await contractRepository.updateIfStatus(contract._id, contractStatus.underManualReview, {
         status: contractStatus.canceled,
         payoutStatus: payoutStatus.canceled,
+        payoutAmount: 0,
+        platformFee: 0,
+        refundedAmount: fullCapturedCents / 100,
         preDisputeStatus: null,
         preDisputePayoutStatus: null,
         disputeResolutionInProgress: false,
@@ -2335,6 +2352,7 @@ export const contractService = {
                 date: now,
                 reason: reason || "Admin ruled in favor of customer",
                 actor: adminActor || "admin",
+                refundCents: fullCapturedCents,
               },
               {
                 event: contractEvent.disputeResolved,
@@ -2597,6 +2615,9 @@ export const contractService = {
       const extraUpdates = {
         status: contractStatus.canceled,
         payoutStatus: payoutCents > 0 ? payoutStatus.paid : payoutStatus.canceled,
+        payoutAmount: Math.round(payoutCents) / 100,
+        platformFee: 0,
+        refundedAmount: Math.round(refundCents) / 100,
         preDisputeStatus: null,
         preDisputePayoutStatus: null,
         disputeResolutionInProgress: false,
@@ -2941,6 +2962,9 @@ export const contractService = {
       const extraUpdates = {
         status: contractStatus.canceled,
         payoutStatus: payoutCents > 0 ? payoutStatus.paid : payoutStatus.canceled,
+        payoutAmount: Math.round(payoutCents) / 100,
+        platformFee: 0,
+        refundedAmount: Math.round(refundCents) / 100,
         preDisputeStatus: null,
         preDisputePayoutStatus: null,
         pendingResolution: null,
@@ -3204,16 +3228,43 @@ export function computeContractPnL(contract) {
   const taxFee = Number(contract.taxFee || 0);
   const grossCollected = Math.round((servicePrice + shippingFee + insuranceFee + taxFee) * 100) / 100;
 
-  const platformFeeEarned = Number(
-    contract.platformFee != null
-      ? contract.platformFee
-      : Math.round(servicePrice * platformFee.rate * 100) / 100
-  );
-  const payoutAmount = Number(
-    contract.payoutAmount != null
-      ? contract.payoutAmount
-      : Math.max(0, Math.round((servicePrice - platformFeeEarned) * 100) / 100)
-  );
+  // Derive realized customer refunds (explicit field, timeline refundCents, or full refund ruling).
+  let refundedAmount = Number(contract.refundedAmount || 0);
+  if (refundedAmount <= 0 && Array.isArray(contract.timeline)) {
+    const timelineRefundCents = contract.timeline.reduce(
+      (sum, entry) => sum + (typeof entry?.refundCents === "number" && entry.refundCents > 0 ? entry.refundCents : 0),
+      0
+    );
+    if (timelineRefundCents > 0) {
+      refundedAmount = Math.round(timelineRefundCents) / 100;
+    } else if (
+      contract.status === contractStatus.canceled &&
+      contract.timeline.some((entry) => entry?.event === contractEvent.adminRuledForUser)
+    ) {
+      refundedAmount = grossCollected;
+    }
+  }
+  refundedAmount = Math.min(grossCollected, Math.max(0, Math.round(refundedAmount * 100) / 100));
+
+  const isRefundedOrCanceled =
+    refundedAmount > 0 || contract.status === contractStatus.canceled;
+
+  const payoutAmount =
+    contract.payoutStatus === payoutStatus.canceled
+      ? 0
+      : Number(
+          contract.payoutAmount != null
+            ? contract.payoutAmount
+            : Math.max(0, Math.round((servicePrice - Math.round(servicePrice * platformFee.rate * 100) / 100) * 100) / 100)
+        );
+
+  const platformFeeEarned = isRefundedOrCanceled
+    ? Math.round((servicePrice - payoutAmount) * 100) / 100
+    : Number(
+        contract.platformFee != null
+          ? contract.platformFee
+          : Math.round(servicePrice * platformFee.rate * 100) / 100
+      );
 
   const hasLabels = Boolean(
     contract.inboundLabelUrl ||
@@ -3263,10 +3314,16 @@ export function computeContractPnL(contract) {
     ? Math.round((grossCollected * 0.029 + 0.30 * paymentCount) * 100) / 100
     : 0;
 
-  const salesTaxRemittance = taxFee;
+  // On canceled/refunded contracts, refunded sales tax is returned to the customer rather than remitted.
+  const salesTaxRemittance =
+    refundedAmount > 0 && contract.status === contractStatus.canceled
+      ? refundedAmount >= Math.max(0, servicePrice + taxFee - payoutAmount)
+        ? 0
+        : Math.round(taxFee * Math.max(0, 1 - refundedAmount / (grossCollected || 1)) * 100) / 100
+      : taxFee;
 
   const totalOutflows = Math.round(
-    (payoutAmount + actualLabelCost + actualInsurancePremium + estimatedStripeFee + salesTaxRemittance) * 100
+    (payoutAmount + refundedAmount + actualLabelCost + actualInsurancePremium + estimatedStripeFee + salesTaxRemittance) * 100
   ) / 100;
 
   const netPlatformProfit = Math.round((grossCollected - totalOutflows) * 100) / 100;
@@ -3285,6 +3342,7 @@ export function computeContractPnL(contract) {
     taxFee,
     payoutAmount,
     platformFee: platformFeeEarned,
+    refundedAmount,
     actualLabelCost,
     actualInsurancePremium,
     estimatedStripeFee,
