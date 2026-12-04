@@ -148,7 +148,7 @@ describe("computePayoutAmount excludes sales tax", () => {
   });
 });
 
-describe("ensureLabels cancellation guard", () => {
+describe("ensureLabels inbound-only purchase", () => {
   beforeEach(() => jest.clearAllMocks());
 
   it("aborts immediately if contract is CANCELED", async () => {
@@ -164,18 +164,15 @@ describe("ensureLabels cancellation guard", () => {
     expect(shippingRepository.saveLabels).not.toHaveBeenCalled();
   });
 
-  it("aborts before outbound leg if contract was canceled during inbound leg", async () => {
+  it("purchases only the inbound label at payment completion", async () => {
     const mockContract = {
       _id: "c_race",
       status: "READY_TO_SHIP",
-      inboundShipmentId: null,
-      outboundShipmentId: null,
+      addressSnapshot: {},
     };
-    // Initial fetch returns READY_TO_SHIP, second fetch (for outbound) returns CANCELED
     ContractModel.findById
       .mockResolvedValueOnce(mockContract)
-      .mockReturnValueOnce({ select: jest.fn().mockResolvedValue({ status: "READY_TO_SHIP" }) })
-      .mockReturnValueOnce({ select: jest.fn().mockResolvedValue({ status: "CANCELED" }) });
+      .mockReturnValueOnce({ select: jest.fn().mockResolvedValue({ status: "READY_TO_SHIP" }) });
 
     shippingService.createInboundLabel.mockResolvedValue({ shipmentId: "shp_1", transactionId: "tx_1" });
     shippingRepository.saveLabels.mockResolvedValue({});
@@ -183,7 +180,34 @@ describe("ensureLabels cancellation guard", () => {
     await ensureLabels("c_race");
 
     expect(shippingService.createInboundLabel).toHaveBeenCalledTimes(1);
+    expect(shippingRepository.saveLabels).toHaveBeenCalledWith(
+      "c_race",
+      "inbound",
+      expect.objectContaining({ shipmentId: "shp_1" })
+    );
     expect(shippingService.createOutboundLabel).not.toHaveBeenCalled();
+    expect(shippingRepository.saveLabels).not.toHaveBeenCalledWith(
+      "c_race",
+      "outbound",
+      expect.anything()
+    );
+  });
+
+  it("skips inbound purchase when any inbound label identifier already exists", async () => {
+    const mockContract = {
+      _id: "c_existing",
+      status: "READY_TO_SHIP",
+      inboundTransactionId: "txn_existing",
+      addressSnapshot: {},
+    };
+    ContractModel.findById
+      .mockResolvedValueOnce(mockContract)
+      .mockReturnValueOnce({ select: jest.fn().mockResolvedValue({ status: "READY_TO_SHIP" }) });
+
+    await ensureLabels("c_existing");
+
+    expect(shippingService.createInboundLabel).not.toHaveBeenCalled();
+    expect(shippingRepository.saveLabels).not.toHaveBeenCalled();
   });
 });
 

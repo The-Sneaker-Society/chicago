@@ -437,10 +437,61 @@ const Mutation = {
           "Unauthorized: Contract does not belong to this member"
         );
       }
-      if (e.message === contractErrors.BAD_TRANSITION) {
-        throw new UserInputError(e.message);
+      if (
+        e.message === contractErrors.BAD_TRANSITION ||
+        e.message === contractErrors.OUTBOUND_LABEL_NOT_READY ||
+        e.message === contractErrors.MISSING_SHIPPING_ADDRESS
+      ) {
+        throw new UserInputError(
+          e.message === contractErrors.OUTBOUND_LABEL_NOT_READY
+            ? "Return label is not ready yet — retry label generation first"
+            : e.message
+        );
       }
       throw new Error(e);
+    }
+  }),
+  retryOutboundLabel: requireAuth(async (parent, args, ctx, info) => {
+    try {
+      return await contractService.retryOutboundLabel(args.contractId, ctx);
+    } catch (e) {
+      if (e.message === contractErrors.CONTRACT_NOT_FOUND) {
+        throw new UserInputError("Contract not found");
+      }
+      if (e.message === contractErrors.UNAUTHORIZED) {
+        throw new ForbiddenError(
+          "Unauthorized: Contract does not belong to this member"
+        );
+      }
+      if (
+        e.message === contractErrors.OUTBOUND_LABEL_NOT_READY ||
+        e.message === contractErrors.OUTBOUND_LABEL_IN_PROGRESS ||
+        e.message === contractErrors.MISSING_SHIPPING_ADDRESS
+      ) {
+        throw new UserInputError(e.message);
+      }
+      throw new Error(e.message || e);
+    }
+  }),
+  updateContractReturnAddress: requireAdmin(async (parent, args, ctx, info) => {
+    try {
+      const adminActor = `admin:${ctx.userId || "unknown"}`;
+      return await contractService.updateReturnShipTo(
+        args.contractId,
+        args.data,
+        adminActor
+      );
+    } catch (e) {
+      if (e.message === contractErrors.CONTRACT_NOT_FOUND) {
+        throw new UserInputError("Contract not found");
+      }
+      if (
+        e.message === contractErrors.RETURN_ADDRESS_LOCKED ||
+        e.message === contractErrors.INVALID_RETURN_ADDRESS
+      ) {
+        throw new UserInputError(e.message);
+      }
+      throw new Error(e.message || e);
     }
   }),
   uploadReturnPackagingPhotos: requireMember(async (parent, args, ctx, info) => {
@@ -891,6 +942,20 @@ const Contract = {
   pnl(parent, args, ctx) {
     if (ctx?.role !== "admin") return null;
     return contractService.computeContractPnL(parent);
+  },
+  // Return destination override contains client street address, phone, and
+  // email — redact from counterparty members just like Contract.client.
+  returnShipTo(parent, args, ctx) {
+    if (!parent?.returnShipTo) return null;
+    const isAdmin = ctx?.role === "admin";
+    const isOwningClient =
+      ctx?.role === "client" &&
+      Boolean(ctx?.dbUser?._id && parent?.clientId) &&
+      String(ctx.dbUser._id) === String(parent.clientId);
+    if (isAdmin || isOwningClient) {
+      return parent.returnShipTo;
+    }
+    return null;
   },
   // Pending return-for-refund ruling contains admin memos & ban flags — admin-only.
   pendingResolution(parent, args, ctx) {

@@ -642,38 +642,36 @@ export async function computePayoutAmount(session, feeCents) {
   return (session.amount_total - feeCents - shipCents - insCents - taxCents) / 100;
 }
 
-// Shippo labels (plan-shipping.md §2.5): purchase inbound + outbound labels
-// sequentially. Failures never roll back payment — the contract stays
-// READY_TO_SHIP with a LABEL_GENERATION_FAILED event and a log-stub
-// notification (no provider, no retry mutation in this PR). Legs that
-// already have labels are skipped so webhook retries can't buy duplicates.
+// Shippo labels (plan-shipping.md §2.5): purchase ONLY the inbound label at
+// payment completion. The outbound label is deferred until READY_FOR_RETURN
+// because Shippo checkout rates expire after ~7 days; it is minted fresh by
+// contractService.ensureOutboundLabel. Failures never roll back payment — the
+// contract stays READY_TO_SHIP with a LABEL_GENERATION_FAILED event. Existing
+// inbound identifiers are skipped so webhook retries can't buy duplicates.
 export async function ensureLabels(contractId) {
   try {
     const fullContract = await ContractModel.findById(contractId);
     if (!fullContract || fullContract.status === contractStatus.canceled) {
       return;
     }
-    for (const leg of ["inbound", "outbound"]) {
-      // Re-verify contract was not canceled during prior leg generation
-      const freshContract = await ContractModel.findById(contractId).select("status");
-      if (freshContract?.status === contractStatus.canceled) {
-        return;
-      }
-      const existingId =
-        leg === "inbound" ? fullContract.inboundShipmentId : fullContract.outboundShipmentId;
-      if (existingId) {
-        console.log(`[SHIPPING_SKIP] contract ${contractId} leg ${leg}: already labeled`);
-        continue;
-      }
+    const freshContract = await ContractModel.findById(contractId).select("status");
+    if (freshContract?.status === contractStatus.canceled) {
+      return;
+    }
+    const alreadyHasInbound =
+      fullContract.inboundShipmentId ||
+      fullContract.inboundTransactionId ||
+      fullContract.inboundLabelUrl ||
+      fullContract.inboundTracking?.trackingNumber;
+    if (alreadyHasInbound) {
+      console.log(`[SHIPPING_SKIP] contract ${contractId} leg inbound: already labeled`);
+    } else {
       try {
-        const label =
-          leg === "inbound"
-            ? await shippingService.createInboundLabel(fullContract)
-            : await shippingService.createOutboundLabel(fullContract);
-        await shippingRepository.saveLabels(contractId, leg, label);
+        const label = await shippingService.createInboundLabel(fullContract);
+        await shippingRepository.saveLabels(contractId, "inbound", label);
       } catch (err) {
         await shippingRepository.pushTimeline(contractId, contractEvent.labelGenerationFailed);
-        console.log(`[SHIPPING_FAIL] contract ${contractId} leg ${leg}: ${err.message}`);
+        console.log(`[SHIPPING_FAIL] contract ${contractId} leg inbound: ${err.message}`);
       }
     }
     if (!fullContract.addressSnapshot) {

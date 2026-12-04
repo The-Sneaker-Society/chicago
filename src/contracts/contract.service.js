@@ -33,6 +33,7 @@ import {
 // One-directional: shipping.service never imports contract.service (no
 // cycle), mirroring the existing stripe.service import below.
 import { shippingService } from "../shipping/shipping.service.js";
+import { shippingRepository } from "../shipping/shipping.repository.js";
 import {
   contractStatus,
   payoutStatus,
@@ -49,6 +50,7 @@ import {
   changeOrderStatus,
   CHANGE_ORDER_MIN_AMOUNT,
   CHANGE_ORDER_ELIGIBLE_STATUSES,
+  outboundLabelStatus,
 } from "./contract.constants.js";
 
 // Mongo status value -> camelCase response key, derived so it can never
@@ -138,6 +140,8 @@ const PUBLIC_TIMELINE_NOTES = Object.freeze({
   [contractEvent.changeOrderExpired]: "Change order expired",
   [contractEvent.changeOrderLatePaymentRefunded]:
     "Late change order payment automatically refunded",
+  [contractEvent.returnAddressUpdated]: "Return shipping address updated",
+  [contractEvent.outboundLabelFailed]: "Return shipping label delayed",
 });
 
 const isRedactedTimelineEvent = (eventName = "") =>
@@ -1022,6 +1026,36 @@ export const contractService = {
       "supplementalServiceTotal",
       "baseCapturedCents",
       "baseRefundedCents",
+      "declaredMarketValue",
+      "shippingFee",
+      "insuranceFee",
+      "insuranceDeclined",
+      "signatureRequired",
+      "shippingPreset",
+      "shippingSpeed",
+      "shippingCarrier",
+      "inboundRateId",
+      "outboundRateId",
+      "inboundServiceToken",
+      "outboundServiceToken",
+      "inboundShipmentId",
+      "inboundTransactionId",
+      "inboundLabelUrl",
+      "inboundTracking",
+      "outboundShipmentId",
+      "outboundTransactionId",
+      "outboundLabelUrl",
+      "outboundTracking",
+      "outboundLabelStatus",
+      "outboundLabelError",
+      "outboundLabelAttemptedAt",
+      "returnShipTo",
+      "returnShipToUpdatedAt",
+      "returnShipToUpdatedBy",
+      "labelCostActual",
+      "insurancePremiumActual",
+      "addressSnapshot",
+      "addressMismatch",
     ];
     const cleanData = { ...data };
     for (const key of DENYLIST) {
@@ -1584,6 +1618,195 @@ export const contractService = {
   },
 
   /**
+   * Idempotent outbound-label mint. The caller may be the member button, an
+   * admin retry, or markReturnShipped. Claiming is atomic so only one
+   * Shippo purchase can run per contract at a time.
+   */
+  async ensureOutboundLabel(
+    contractId,
+    { actor = "system", isAdmin = false, throwOnError = true } = {}
+  ) {
+    const contract = await contractRepository.findById(contractId);
+    if (!contract) {
+      throw new Error(contractErrors.CONTRACT_NOT_FOUND);
+    }
+    if (
+      contract.outboundLabelUrl ||
+      contract.outboundTransactionId ||
+      contract.outboundShipmentId
+    ) {
+      return true;
+    }
+
+    const allowed = [contractStatus.readyForReturn];
+    if (isAdmin) {
+      allowed.push(
+        contractStatus.returnShipped,
+        contractStatus.awaitingReturnForRefund
+      );
+    }
+    if (!allowed.includes(contract.status)) {
+      throw new Error(contractErrors.OUTBOUND_LABEL_NOT_READY);
+    }
+
+    const claimed = await shippingRepository.claimOutboundLabel(contractId);
+    if (!claimed) {
+      const fresh = await contractRepository.findById(contractId);
+      if (
+        fresh?.outboundLabelUrl ||
+        fresh?.outboundTransactionId ||
+        fresh?.outboundShipmentId
+      ) {
+        return true;
+      }
+      throw new Error(contractErrors.OUTBOUND_LABEL_IN_PROGRESS);
+    }
+
+    let label;
+    try {
+      label = await shippingService.createOutboundLabel(claimed);
+    } catch (err) {
+      await shippingRepository.markOutboundLabelFailed(contractId, err.message);
+      await shippingRepository.pushTimeline(
+        contractId,
+        contractEvent.outboundLabelFailed,
+        { reason: err.message, actor }
+      );
+      if (throwOnError) throw err;
+      console.log(
+        `[OUTBOUND_LABEL_FAIL] contract ${contractId}: ${err.message}`
+      );
+      return false;
+    }
+
+    // Once Shippo has minted a paid label, NEVER reset outboundLabelStatus to
+    // FAILED — a retry would purchase a duplicate label. Log full transaction
+    // identifiers for manual reconciliation instead.
+    try {
+      await shippingRepository.saveLabels(contractId, "outbound", label);
+    } catch (err) {
+      console.error(
+        `[OUTBOUND_LABEL_PERSIST_FAIL] contract ${contractId}: ${err.message} ` +
+          `txn=${label.transactionId} shipment=${label.shipmentId} ` +
+          `tracking=${label.trackingNumber} url=${label.labelUrl}`
+      );
+      throw err;
+    }
+
+    // Post-save bookkeeping is best-effort: the label already exists, so a
+    // timeline write failure must never trigger a retry purchase.
+    // Note: actual postage and insurancePremium are already atomically $inc'd
+    // by shippingRepository.saveLabels on both inbound and outbound legs.
+    try {
+      if (label.serviceFallback) {
+        await shippingRepository.pushTimeline(
+          contractId,
+          contractEvent.outboundServiceFallback,
+          {
+            reason: `Requested ${label.requestedServiceToken}; used ${label.serviceToken}`,
+            actor: "system",
+          }
+        );
+      }
+    } catch (err) {
+      console.log(
+        `[OUTBOUND_LABEL_BOOKKEEPING_FAIL] contract ${contractId}: ${err.message}`
+      );
+    }
+
+    return true;
+  },
+
+  /**
+   * Member/admin retry for a failed or missed deferred outbound purchase.
+   * RETURN_SHIPPED repair is admin-only.
+   */
+  async retryOutboundLabel(contractId, ctx = {}) {
+    const isAdmin = ctx?.role === "admin";
+    const requesterDbId = ctx?.dbUser?._id;
+    const contract = isAdmin
+      ? await contractRepository.findById(contractId)
+      : requesterDbId
+        ? await contractRepository.findByIdForParty(contractId, requesterDbId)
+        : null;
+    if (!contract) {
+      throw new Error(contractErrors.CONTRACT_NOT_FOUND);
+    }
+    if (!isAdmin && String(contract.memberId) !== String(requesterDbId)) {
+      throw new Error(contractErrors.UNAUTHORIZED);
+    }
+    return await this.ensureOutboundLabel(contractId, {
+      actor: isAdmin ? `admin:${ctx.userId || "unknown"}` : "member",
+      isAdmin,
+      throwOnError: true,
+    });
+  },
+
+  /**
+   * Admin-only return destination override. The address is locked once the
+   * outbound label exists or the contract has left READY_FOR_RETURN.
+   */
+  async updateReturnShipTo(contractId, input = {}, adminActor = "admin") {
+    const contract = await contractRepository.findById(contractId);
+    if (!contract) {
+      throw new Error(contractErrors.CONTRACT_NOT_FOUND);
+    }
+    if (
+      contract.outboundLabelUrl ||
+      contract.outboundTransactionId ||
+      contract.outboundShipmentId ||
+      contract.outboundLabelStatus === outboundLabelStatus.purchasing
+    ) {
+      throw new Error(contractErrors.RETURN_ADDRESS_LOCKED);
+    }
+    if (
+      [
+        contractStatus.returnShipped,
+        contractStatus.deliveredToUser,
+        contractStatus.completed,
+        contractStatus.canceled,
+      ].includes(contract.status)
+    ) {
+      throw new Error(contractErrors.RETURN_ADDRESS_LOCKED);
+    }
+
+    const clean = (value) =>
+      typeof value === "string" ? value.trim() : "";
+    const rawCountry = clean(input.country);
+    const normalizedCountry = (rawCountry || "US").toUpperCase();
+    const address = {
+      name: clean(input.name) || null,
+      street1: clean(input.street1),
+      street2: clean(input.street2) || null,
+      city: clean(input.city),
+      state: clean(input.state),
+      zip: clean(input.zip),
+      country: normalizedCountry,
+      phone: clean(input.phone) || null,
+      email: clean(input.email) || null,
+    };
+    if (
+      !address.street1 ||
+      !address.city ||
+      !address.state ||
+      !address.zip ||
+      !/^[A-Z]{2}$/.test(address.country)
+    ) {
+      throw new Error(contractErrors.INVALID_RETURN_ADDRESS);
+    }
+
+    const saved = await shippingRepository.saveReturnShipTo(
+      contractId,
+      address,
+      adminActor
+    );
+    if (!saved) {
+      throw new Error(contractErrors.RETURN_ADDRESS_LOCKED);
+    }
+    return true;
+  },
+
+  /**
    * Member marks restoration work done — shoes stay in member custody,
    * awaiting batch dropoff (READY_FOR_RETURN). The return-label + packing
    * photo + ship flow lives on that state; payout/cancel/cron are untouched.
@@ -1611,6 +1834,18 @@ export const contractService = {
     await this.transitionTo(contractId, contractStatus.readyForReturn, {
       timelinePayload: { event: contractEvent.readyForReturn },
     });
+    // Best-effort mint: a Shippo/address/claim error must not undo completion.
+    try {
+      await this.ensureOutboundLabel(contractId, {
+        actor: "member",
+        isAdmin: false,
+        throwOnError: false,
+      });
+    } catch (err) {
+      console.log(
+        `[OUTBOUND_LABEL_DEFERRED] contract ${contractId}: ${err.message}`
+      );
+    }
     return true;
   },
 
@@ -1964,6 +2199,23 @@ export const contractService = {
     if (contract.status !== contractStatus.readyForReturn) {
       throw new Error(contractErrors.BAD_TRANSITION);
     }
+    if (
+      !contract.outboundLabelUrl &&
+      !contract.outboundTransactionId &&
+      !contract.outboundShipmentId
+    ) {
+      // A manual "shipped" click is a final chance to mint; if Shippo still
+      // fails, do not advance into a label-less shipment.
+      await this.ensureOutboundLabel(contractId, {
+        actor: "member",
+        isAdmin: false,
+        throwOnError: true,
+      });
+    }
+    const fresh = await contractRepository.findById(contractId);
+    if (!fresh?.outboundTracking?.trackingNumber && !fresh?.outboundLabelUrl) {
+      throw new Error(contractErrors.OUTBOUND_LABEL_NOT_READY);
+    }
     // transitionTo returns the updated doc — resolvers expose Boolean!.
     await this.transitionTo(contractId, contractStatus.returnShipped, {
       timelinePayload: { event: contractEvent.returnShipped },
@@ -2144,12 +2396,20 @@ export const contractService = {
       const hasLabels = Boolean(
         contract.inboundShipmentId ||
         contract.inboundTransactionId ||
+        contract.inboundLabelUrl ||
         contract.outboundShipmentId ||
-        contract.outboundTransactionId
+        contract.outboundTransactionId ||
+        contract.outboundLabelUrl
       );
-      const labelCost = hasLabels
-        ? (contract.shippingFee || 0) + (contract.insuranceFee || 0)
-        : 0;
+      // Deferred outbound means only the inbound label exists at this stage.
+      // Use the real purchased cost when recorded; older contracts that
+      // predate labelCostActual keep the legacy full-roundtrip deduction.
+      const labelCost =
+        Number(contract.labelCostActual) > 0
+          ? Number(contract.labelCostActual)
+          : hasLabels
+            ? (contract.shippingFee || 0) + (contract.insuranceFee || 0)
+            : 0;
       const labelCostCents = Math.round(labelCost * 100);
 
       let details = null;
@@ -2886,6 +3146,20 @@ export const contractService = {
       );
       if (!updated) {
         throw new Error(contractErrors.DISPUTE_NOT_OPEN);
+      }
+      // Best-effort deferred outbound label mint when a return-for-refund is
+      // approved before READY_FOR_RETURN. Never rolls back the ruling; admins
+      // can retry from the contract detail page if Shippo is unavailable.
+      try {
+        await this.ensureOutboundLabel(contract._id, {
+          actor: adminActor || "admin",
+          isAdmin: true,
+          throwOnError: false,
+        });
+      } catch (labelErr) {
+        console.log(
+          `[RETURN_FOR_REFUND_LABEL_DEFERRED] contract ${contract._id}: ${labelErr.message}`
+        );
       }
       return true;
     } catch (err) {

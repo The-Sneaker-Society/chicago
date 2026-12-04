@@ -1,5 +1,10 @@
 import ContractModel from "../models/Contract.model.js";
-import { contractEvent } from "../contracts/contract.constants.js";
+import {
+  contractEvent,
+  outboundLabelStatus,
+} from "../contracts/contract.constants.js";
+
+const OUTBOUND_LABEL_LEASE_MS = 15 * 60 * 1000;
 
 /**
  * Thin persistence for the shipping domain. Owns no business rules —
@@ -64,16 +69,91 @@ export const shippingRepository = {
       },
       $push: { timeline: { event, date: new Date() } },
     };
+    if (prefix === "outbound") {
+      update.outboundLabelStatus = outboundLabelStatus.ready;
+      update.outboundLabelError = null;
+    }
     const cost = Number(label?.amount || 0);
-    if (cost > 0) {
-      update.$inc = { labelCostActual: cost };
+    const ins = Number(label?.insurancePremium || 0);
+    const inc = {};
+    if (cost > 0) inc.labelCostActual = cost;
+    if (ins > 0) inc.insurancePremiumActual = ins;
+    if (Object.keys(inc).length) {
+      update.$inc = inc;
+    }
+    if (prefix === "outbound") {
+      return await ContractModel.findOneAndUpdate(
+        {
+          _id: contractId,
+          outboundTransactionId: null,
+          outboundLabelUrl: null,
+        },
+        update,
+        { new: true }
+      );
     }
     return await ContractModel.findByIdAndUpdate(contractId, update);
   },
 
-  async pushTimeline(contractId, event) {
+  /**
+   * Atomic purchase lease. Prevents the member button, an admin retry, and
+   * a webhook replay from buying the same outbound label concurrently.
+   * Stale PURCHASING leases expire so a crashed process can be retried.
+   */
+  async claimOutboundLabel(contractId) {
+    const staleBefore = new Date(Date.now() - OUTBOUND_LABEL_LEASE_MS);
+    return await ContractModel.findOneAndUpdate(
+      {
+        _id: contractId,
+        outboundLabelUrl: null,
+        outboundTransactionId: null,
+        outboundShipmentId: null,
+        $or: [
+          { outboundLabelStatus: { $in: [outboundLabelStatus.none, outboundLabelStatus.failed] } },
+          { outboundLabelStatus: { $exists: false } },
+          {
+            outboundLabelStatus: outboundLabelStatus.purchasing,
+            $or: [
+              { outboundLabelAttemptedAt: { $lt: staleBefore } },
+              { outboundLabelAttemptedAt: null },
+              { outboundLabelAttemptedAt: { $exists: false } },
+            ],
+          },
+        ],
+      },
+      {
+        $set: {
+          outboundLabelStatus: outboundLabelStatus.purchasing,
+          outboundLabelAttemptedAt: new Date(),
+          outboundLabelError: null,
+        },
+      },
+      { new: true }
+    );
+  },
+
+  async markOutboundLabelFailed(contractId, message) {
     return await ContractModel.findByIdAndUpdate(contractId, {
-      $push: { timeline: { event, date: new Date() } },
+      $set: {
+        outboundLabelStatus: outboundLabelStatus.failed,
+        outboundLabelError: String(message || "OUTBOUND_LABEL_FAILED"),
+      },
+    });
+  },
+
+  async pushTimeline(contractId, event, payload = {}) {
+    return await ContractModel.findByIdAndUpdate(contractId, {
+      $push: {
+        timeline: {
+          event,
+          date: new Date(),
+          ...(payload.reason !== undefined ? { reason: payload.reason } : {}),
+          ...(payload.actor !== undefined ? { actor: payload.actor } : {}),
+          ...(typeof payload.refundCents === "number"
+            ? { refundCents: payload.refundCents }
+            : {}),
+        },
+      },
     });
   },
 
@@ -82,5 +162,36 @@ export const shippingRepository = {
       addressSnapshot: snapshot,
       addressMismatch,
     });
+  },
+
+  /**
+   * Per-contract return destination override. Kept separate from the
+   * inbound evidence snapshot and locked by the service once a label exists.
+   */
+  async saveReturnShipTo(contractId, address, actor) {
+    return await ContractModel.findOneAndUpdate(
+      {
+        _id: contractId,
+        outboundLabelUrl: null,
+        outboundTransactionId: null,
+        outboundShipmentId: null,
+        outboundLabelStatus: { $ne: outboundLabelStatus.purchasing },
+      },
+      {
+        $set: {
+          returnShipTo: address,
+          returnShipToUpdatedAt: new Date(),
+          returnShipToUpdatedBy: actor,
+        },
+        $push: {
+          timeline: {
+            event: contractEvent.returnAddressUpdated,
+            date: new Date(),
+            actor,
+          },
+        },
+      },
+      { new: true }
+    );
   },
 };
