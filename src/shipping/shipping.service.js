@@ -657,6 +657,25 @@ export const shippingService = {
   },
 
   /**
+   * Requests an async Shippo refund for an unused purchased label transaction.
+   * Throws when SHIPPO_API_KEY is missing or Shippo rejects the request.
+   */
+  async refundLabel(transactionId) {
+    if (!transactionId) {
+      throw new Error(contractErrors.SHIPPO_TRANSACTION_FAILED);
+    }
+    const client = shippoClient();
+    const refund = await client.refunds.create({
+      transaction: transactionId,
+      async: true,
+    });
+    return {
+      id: refund?.objectId ?? refund?.object_id ?? refund?.id ?? null,
+      status: refund?.status ?? null,
+    };
+  },
+
+  /**
    * Best-effort address snapshot for the admin evidence viewer
    * (features.md:11). Never throws — callers log and continue.
    */

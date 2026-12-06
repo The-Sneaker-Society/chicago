@@ -92,12 +92,26 @@ describe("Contract Transitions & Cancellation Flow (Feature #10)", () => {
         taxFee: 999,
         platformFee: 999,
         payoutAmount: 999,
+        activeCheckoutSessionIds: ["cs_hack"],
+        inboundLabelAccessedAt: new Date(),
+        inboundLabelAccessCount: 99,
+        inboundLabelRefundId: "ref_hack",
+        inboundLabelRefundStatus: "SUCCESS",
+        canceledLabelAlert: true,
+        canceledLabelScannedAt: new Date(),
         afterFormNotes: "Legit update",
       });
 
       expect(mockContract.status).toBe(contractStatus.pendingReview);
       expect(mockContract.payoutStatus).toBe(payoutStatus.pending);
       expect(mockContract.stripePaymentIntentId).toBeUndefined();
+      expect(mockContract.activeCheckoutSessionIds).toBeUndefined();
+      expect(mockContract.inboundLabelAccessedAt).toBeUndefined();
+      expect(mockContract.inboundLabelAccessCount).toBeUndefined();
+      expect(mockContract.inboundLabelRefundId).toBeUndefined();
+      expect(mockContract.inboundLabelRefundStatus).toBeUndefined();
+      expect(mockContract.canceledLabelAlert).toBeUndefined();
+      expect(mockContract.canceledLabelScannedAt).toBeUndefined();
       expect(mockContract.afterFormNotes).toBe("Legit update");
       expect(contractRepository.save).toHaveBeenCalledWith(mockContract);
     });
@@ -157,10 +171,36 @@ describe("Contract Transitions & Cancellation Flow (Feature #10)", () => {
       // No refund called for pre-payment stage
       expect(stripeService.refundContractPayment).not.toHaveBeenCalled();
     });
+
+    test("expires all activeCheckoutSessionIds deduplicated with pending chat proposals", async () => {
+      const mockContract = {
+        _id: "c101",
+        clientId: "u1",
+        memberId: "m1",
+        chatId: "chat1",
+        status: contractStatus.priceProposed,
+        activeCheckoutSessionIds: ["cs_123", "cs_itemized_456"],
+      };
+
+      contractRepository.findByIdForParty.mockResolvedValue(mockContract);
+      contractRepository.findById.mockResolvedValue(mockContract);
+      contractRepository.updateById.mockResolvedValue({ ...mockContract, status: contractStatus.canceled });
+      chatRepository.findPendingProposals.mockResolvedValue([
+        { _id: "msg1", chatId: "chat1", metadata: { status: "pending", checkoutSessionId: "cs_123" } },
+      ]);
+      chatRepository.saveMessage.mockResolvedValue(true);
+      stripeService.expireCheckoutSession.mockResolvedValue(true);
+
+      await contractService.cancelContract("c101", "Changed mind", { role: "client", dbUser: { _id: "u1" } });
+
+      expect(stripeService.expireCheckoutSession).toHaveBeenCalledTimes(2);
+      expect(stripeService.expireCheckoutSession).toHaveBeenCalledWith("cs_123");
+      expect(stripeService.expireCheckoutSession).toHaveBeenCalledWith("cs_itemized_456");
+    });
   });
 
   describe("cancelContract - Post-payment (Stage B - READY_TO_SHIP)", () => {
-    test("refunds service fee + tax minus label costs and Stripe processing fee", async () => {
+    test("refunds service fee + tax minus label costs and Stripe processing fee atomically", async () => {
       const mockContract = {
         _id: "c200",
         clientId: "u1",
@@ -177,7 +217,9 @@ describe("Contract Transitions & Cancellation Flow (Feature #10)", () => {
 
       contractRepository.findByIdForParty.mockResolvedValue(mockContract);
       contractRepository.findById.mockResolvedValue(mockContract);
-      contractRepository.updateById.mockResolvedValue({ ...mockContract, status: contractStatus.canceled });
+      contractRepository.claimForResolution.mockResolvedValue({ ...mockContract, disputeResolutionInProgress: true });
+      contractRepository.recordBaseRefund.mockResolvedValue({});
+      contractRepository.updateIfStatus.mockResolvedValue({ ...mockContract, status: contractStatus.canceled });
       chatRepository.findPendingProposals.mockResolvedValue([]);
       stripeService.getPaymentIntentDetails.mockResolvedValue({
         amountTotalCents: 25500,
@@ -187,6 +229,11 @@ describe("Contract Transitions & Cancellation Flow (Feature #10)", () => {
 
       const ctx = { role: "client", dbUser: { _id: "u1" } };
       await contractService.cancelContract("c200", "No longer need service", ctx);
+
+      expect(contractRepository.claimForResolution).toHaveBeenCalledWith(
+        "c200",
+        contractStatus.readyToShip
+      );
 
       // Total paid from Stripe = 25500 cents
       // Label cost = 30 + 10 = $40.00 (4000 cents)
@@ -198,13 +245,17 @@ describe("Contract Transitions & Cancellation Flow (Feature #10)", () => {
         reason: "requested_by_customer",
         contractId: "c200",
       });
+      expect(contractRepository.recordBaseRefund).toHaveBeenCalledWith("c200", 20511);
 
-      // Atomic update combining payoutStatus, status, and timeline with reason, actor, refundCents
-      expect(contractRepository.updateById).toHaveBeenCalledWith(
+      // Atomic CAS update combining payoutStatus, status, baseRefundedCents, claim release, and timeline
+      expect(contractRepository.updateIfStatus).toHaveBeenCalledWith(
         "c200",
+        contractStatus.readyToShip,
         expect.objectContaining({
           status: contractStatus.canceled,
           payoutStatus: payoutStatus.canceled,
+          disputeResolutionInProgress: false,
+          baseRefundedCents: 20511,
           $push: {
             timeline: expect.objectContaining({
               event: contractEvent.contractCanceled,
@@ -213,8 +264,7 @@ describe("Contract Transitions & Cancellation Flow (Feature #10)", () => {
               refundCents: 20511,
             }),
           },
-        }),
-        expect.any(Object)
+        })
       );
     });
 
@@ -236,7 +286,9 @@ describe("Contract Transitions & Cancellation Flow (Feature #10)", () => {
 
       contractRepository.findByIdForParty.mockResolvedValue(mockContract);
       contractRepository.findById.mockResolvedValue(mockContract);
-      contractRepository.updateById.mockResolvedValue({ ...mockContract, status: contractStatus.canceled });
+      contractRepository.claimForResolution.mockResolvedValue({ ...mockContract, disputeResolutionInProgress: true });
+      contractRepository.recordBaseRefund.mockResolvedValue({});
+      contractRepository.updateIfStatus.mockResolvedValue({ ...mockContract, status: contractStatus.canceled });
       chatRepository.findPendingProposals.mockResolvedValue([]);
       stripeService.getPaymentIntentDetails.mockResolvedValue({
         amountTotalCents: 25500,
@@ -256,6 +308,48 @@ describe("Contract Transitions & Cancellation Flow (Feature #10)", () => {
         reason: "requested_by_customer",
         contractId: "c201",
       });
+    });
+
+    test("aborts without Stripe refund when claimForResolution loses race (e.g., carrier scan moved status)", async () => {
+      const mockContract = {
+        _id: "c203",
+        clientId: "u1",
+        memberId: "m1",
+        status: contractStatus.readyToShip,
+        stripePaymentIntentId: "pi_paid_125",
+        proposedPrice: 200,
+      };
+      contractRepository.findByIdForParty.mockResolvedValue(mockContract);
+      contractRepository.claimForResolution.mockResolvedValue(null);
+
+      await expect(
+        contractService.cancelContract("c203", "Race cancel", { role: "client", dbUser: { _id: "u1" } })
+      ).rejects.toThrow(contractErrors.CANCEL_NOT_ALLOWED);
+
+      expect(stripeService.refundContractPayment).not.toHaveBeenCalled();
+      expect(contractRepository.updateIfStatus).not.toHaveBeenCalled();
+    });
+
+    test("releases claim when Stripe refund throws before money moves", async () => {
+      const mockContract = {
+        _id: "c204",
+        clientId: "u1",
+        memberId: "m1",
+        status: contractStatus.readyToShip,
+        stripePaymentIntentId: "pi_paid_126",
+        proposedPrice: 200,
+      };
+      contractRepository.findByIdForParty.mockResolvedValue(mockContract);
+      contractRepository.claimForResolution.mockResolvedValue({ ...mockContract, disputeResolutionInProgress: true });
+      contractRepository.releaseResolutionClaim.mockResolvedValue({});
+      stripeService.getPaymentIntentDetails.mockResolvedValue({ amountTotalCents: 20000, feeCents: 610 });
+      stripeService.refundContractPayment.mockRejectedValue(new Error("stripe down"));
+
+      await expect(
+        contractService.cancelContract("c204", "Changed mind", { role: "client", dbUser: { _id: "u1" } })
+      ).rejects.toThrow("stripe down");
+
+      expect(contractRepository.releaseResolutionClaim).toHaveBeenCalledWith("c204");
     });
 
     test("member cannot cancel at READY_TO_SHIP and receives CANCEL_NOT_ALLOWED", async () => {

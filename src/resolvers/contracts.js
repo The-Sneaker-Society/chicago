@@ -1,6 +1,6 @@
 import { ForbiddenError, UserInputError } from "apollo-server-core";
 import { contractService, sanitizeTimelineForDisplay } from "../contracts/contract.service.js";
-import { contractErrors } from "../contracts/contract.constants.js";
+import { contractErrors, contractStatus } from "../contracts/contract.constants.js";
 import { ledgerErrors } from "../member-ledger/member-ledger.constants.js";
 import { moderationService } from "../moderation/moderation.service.js";
 import { moderationErrors } from "../moderation/moderation.constants.js";
@@ -936,6 +936,19 @@ const Mutation = {
       throw new Error(e.message || e);
     }
   }),
+  accessInboundLabel: requireClient(async (parent, args, ctx) => {
+    try {
+      return await contractService.accessInboundLabel(args.contractId, ctx);
+    } catch (e) {
+      if (e.message === contractErrors.CONTRACT_NOT_FOUND) {
+        throw new UserInputError("Contract not found");
+      }
+      if (e.message === contractErrors.INBOUND_LABEL_UNAVAILABLE) {
+        throw new UserInputError("Inbound shipping label is unavailable");
+      }
+      throw new Error(e.message || e);
+    }
+  }),
 };
 
 const toIsoOrNull = (val) => (val ? new Date(val).toISOString() : null);
@@ -956,6 +969,49 @@ const Contract = {
   timeline(parent, args, ctx) {
     if (ctx?.role === "admin") return parent?.timeline || [];
     return sanitizeTimelineForDisplay(parent?.timeline);
+  },
+  hasInboundLabel(parent) {
+    return Boolean(
+      parent?.inboundLabelUrl ||
+        parent?.inboundTransactionId ||
+        parent?.inboundShipmentId
+    );
+  },
+  async inboundLabelUrl(parent, args, ctx) {
+    if (!parent?.inboundLabelUrl) return null;
+    if (ctx?.role === "admin") {
+      return parent.inboundLabelUrl;
+    }
+    const redactedStatuses = [
+      contractStatus.canceled,
+      contractStatus.underManualReview,
+      contractStatus.awaitingReturnForRefund,
+    ];
+    if (redactedStatuses.includes(parent.status)) {
+      return null;
+    }
+    const [member, client] = await Promise.all([
+      parent.memberId ? contractService.getContractMember(parent.memberId) : null,
+      parent.clientId ? contractService.getContractClient(parent.clientId) : null,
+    ]);
+    const isBanned = (doc) =>
+      Boolean(doc && (doc.isActive === false || doc.suspendedAt || doc.deletedAt));
+    if (isBanned(member) || isBanned(client)) {
+      return null;
+    }
+    return parent.inboundLabelUrl;
+  },
+  inboundLabelAccessedAt(parent) {
+    return toIsoOrNull(parent?.inboundLabelAccessedAt);
+  },
+  inboundLabelAccessCount(parent) {
+    return parent?.inboundLabelAccessCount ?? 0;
+  },
+  canceledLabelAlert(parent) {
+    return Boolean(parent?.canceledLabelAlert);
+  },
+  canceledLabelScannedAt(parent) {
+    return toIsoOrNull(parent?.canceledLabelScannedAt);
   },
   changeOrders(parent) {
     return parent?.changeOrders || [];

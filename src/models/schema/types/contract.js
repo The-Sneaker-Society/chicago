@@ -119,6 +119,11 @@ const contractTypeDefs = gql`
     inboundTransactionId: String
     outboundTransactionId: String
     inboundLabelUrl: String
+    inboundLabelAccessedAt: String
+    inboundLabelAccessCount: Int
+    canceledLabelAlert: Boolean
+    canceledLabelScannedAt: String
+    hasInboundLabel: Boolean!
     outboundLabelUrl: String
     outboundLabelStatus: String
     outboundLabelError: String
@@ -588,6 +593,7 @@ const contractTypeDefs = gql`
     proposeChangeOrder(input: ProposeChangeOrderInput!): ChangeOrder!
     declineChangeOrder(contractId: ID!, changeOrderId: ID!, reason: String): Boolean!
     cancelChangeOrder(contractId: ID!, changeOrderId: ID!): Boolean!
+    accessInboundLabel(contractId: ID!): String!
   }
 `;
 

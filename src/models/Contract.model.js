@@ -212,6 +212,13 @@ const ContractSchema = new mongoose.Schema(
     supplementalServiceTotal: { type: Number, default: 0 },
     baseCapturedCents: { type: Number },
     baseRefundedCents: { type: Number, default: 0 },
+    activeCheckoutSessionIds: [{ type: String }],
+    inboundLabelAccessedAt: { type: Date, default: null },
+    inboundLabelAccessCount: { type: Number, default: 0 },
+    inboundLabelRefundId: { type: String, default: null },
+    inboundLabelRefundStatus: { type: String, default: null },
+    canceledLabelAlert: { type: Boolean, default: false },
+    canceledLabelScannedAt: { type: Date, default: null },
   },
   {
     timestamps: true,

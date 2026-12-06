@@ -2,11 +2,17 @@ import { handleShippoWebhook } from "../shipping.webhook.js";
 import { shippingService } from "../shipping.service.js";
 import { shippingRepository } from "../shipping.repository.js";
 import { contractRepository } from "../../contracts/contract.repository.js";
-import { contractStatus, contractEvent } from "../../contracts/contract.constants.js";
+import { memberRepository } from "../../members/member.repository.js";
+import { sendEmail } from "../../utils/sendEmail.js";
+import { contractStatus, contractEvent, payoutStatus } from "../../contracts/contract.constants.js";
 
 jest.mock("../shipping.service.js");
 jest.mock("../shipping.repository.js");
 jest.mock("../../contracts/contract.repository.js");
+jest.mock("../../members/member.repository.js", () => ({
+  memberRepository: { findById: jest.fn() },
+}));
+jest.mock("../../utils/sendEmail.js", () => ({ sendEmail: jest.fn() }));
 
 describe("handleShippoWebhook cancellation guards", () => {
   let req;
@@ -45,12 +51,12 @@ describe("handleShippoWebhook cancellation guards", () => {
     expect(shippingRepository.saveLabels).not.toHaveBeenCalled();
   });
 
-  it("ignores track_updated if contract is CANCELED", async () => {
+  it("ignores pre_transit track_updated if contract is CANCELED", async () => {
     shippingService.verifyShippoEvent.mockReturnValue({
       event: "track_updated",
       data: {
         tracking_number: "TRK999",
-        tracking_status: { status: "TRANSIT" },
+        tracking_status: { status: "PRE_TRANSIT" },
       },
     });
 
@@ -62,7 +68,7 @@ describe("handleShippoWebhook cancellation guards", () => {
       leg: "inbound",
     });
 
-    shippingService.normalizeTrackingStatus.mockReturnValue("IN_TRANSIT");
+    shippingService.normalizeTrackingStatus.mockReturnValue("pre_transit");
 
     req = { body: {} };
 
@@ -70,6 +76,116 @@ describe("handleShippoWebhook cancellation guards", () => {
 
     expect(res.sendStatus).toHaveBeenCalledWith(200);
     expect(contractRepository.updateById).not.toHaveBeenCalled();
+    expect(contractRepository.recordCanceledLabelScan).not.toHaveBeenCalled();
+    expect(sendEmail).not.toHaveBeenCalled();
+  });
+
+  it("alerts support and flags canceledLabelAlert when a CANCELED label is scanned in_transit or delivered", async () => {
+    shippingService.verifyShippoEvent.mockReturnValue({
+      event: "track_updated",
+      data: {
+        tracking_number: "TRK_CANCELED_1",
+        tracking_status: { status: "TRANSIT" },
+      },
+    });
+    shippingRepository.findByTrackingNumber.mockResolvedValue({
+      contract: {
+        _id: "c_canceled_alert",
+        orderRef: "SS-CAN123",
+        status: contractStatus.canceled,
+      },
+      leg: "inbound",
+    });
+    shippingService.normalizeTrackingStatus.mockReturnValue("in_transit");
+    contractRepository.recordCanceledLabelScan.mockResolvedValue({
+      _id: "c_canceled_alert",
+      canceledLabelAlert: true,
+    });
+    sendEmail.mockResolvedValue({ sent: true });
+
+    await handleShippoWebhook({ body: {} }, res);
+
+    expect(res.sendStatus).toHaveBeenCalledWith(200);
+    expect(contractRepository.updateIfStatus).not.toHaveBeenCalled();
+    expect(contractRepository.recordCanceledLabelScan).toHaveBeenCalledWith(
+      "c_canceled_alert",
+      expect.objectContaining({
+        leg: "inbound",
+        scanState: "in_transit",
+        trackingNumber: "TRK_CANCELED_1",
+        now: expect.any(Date),
+      })
+    );
+    expect(sendEmail).toHaveBeenCalledWith(
+      expect.stringContaining("SS-CAN123"),
+      process.env.EMAIL_FROM || "support@thesneakersociety.com",
+      expect.objectContaining({
+        contractId: "c_canceled_alert",
+        trackingNumber: "TRK_CANCELED_1",
+        scanState: "in_transit",
+      }),
+      expect.stringMatching(/canceled_label_alert\.html$/)
+    );
+  });
+
+  it("does not re-email support on duplicate CANCELED label scan when recordCanceledLabelScan returns null", async () => {
+    shippingService.verifyShippoEvent.mockReturnValue({
+      event: "track_updated",
+      data: {
+        tracking_number: "TRK_CANCELED_1",
+        tracking_status: { status: "DELIVERED" },
+      },
+    });
+    shippingRepository.findByTrackingNumber.mockResolvedValue({
+      contract: { _id: "c_canceled_dup", status: contractStatus.canceled },
+      leg: "inbound",
+    });
+    shippingService.normalizeTrackingStatus.mockReturnValue("delivered");
+    contractRepository.recordCanceledLabelScan.mockResolvedValue(null);
+
+    await handleShippoWebhook({ body: {} }, res);
+
+    expect(res.sendStatus).toHaveBeenCalledWith(200);
+    expect(sendEmail).not.toHaveBeenCalled();
+  });
+
+  it("freezes payoutStatus and omits payoutEligibleAt on outbound delivery when member is banned", async () => {
+    shippingService.verifyShippoEvent.mockReturnValue({
+      event: "track_updated",
+      data: {
+        tracking_number: "TRK_BAN_RET",
+        tracking_status: { status: "DELIVERED" },
+      },
+    });
+    shippingRepository.findByTrackingNumber.mockResolvedValue({
+      contract: {
+        _id: "c_ret_banned",
+        memberId: "m_banned",
+        status: contractStatus.returnShipped,
+      },
+      leg: "outbound",
+    });
+    shippingService.normalizeTrackingStatus.mockReturnValue("delivered");
+    memberRepository.findById.mockResolvedValue({
+      _id: "m_banned",
+      isActive: false,
+      suspendedAt: new Date(),
+    });
+    contractRepository.updateIfStatus.mockResolvedValue({});
+
+    await handleShippoWebhook({ body: {} }, res);
+
+    expect(res.sendStatus).toHaveBeenCalledWith(200);
+    expect(contractRepository.updateIfStatus).toHaveBeenCalledWith(
+      "c_ret_banned",
+      contractStatus.returnShipped,
+      expect.objectContaining({
+        status: contractStatus.deliveredToUser,
+        payoutStatus: payoutStatus.frozen,
+      })
+    );
+    const updateArg = contractRepository.updateIfStatus.mock.calls[0][2];
+    expect(updateArg).not.toHaveProperty("payoutEligibleAt");
   });
 
   it("does not regress UNDER_MANUAL_REVIEW on outbound redelivery", async () => {

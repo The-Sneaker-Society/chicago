@@ -179,6 +179,9 @@ export const chatService = {
       proposedPrice: price,
       status: contractStatus.priceProposed,
       $push: { timeline: { event: timelineEvent.priceProposedByMember || timelineEvent.priceProposed || "PRICE_PROPOSED_BY_MEMBER", date: new Date() } },
+      ...(checkoutSessionId
+        ? { $addToSet: { activeCheckoutSessionIds: checkoutSessionId } }
+        : {}),
     });
 
     const messageData = {

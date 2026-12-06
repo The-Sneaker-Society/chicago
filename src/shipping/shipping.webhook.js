@@ -1,8 +1,23 @@
-import { contractStatus, contractEvent } from "../contracts/contract.constants.js";
+import path from "path";
+import {
+  contractStatus,
+  contractEvent,
+  payoutStatus,
+} from "../contracts/contract.constants.js";
 import { contractRepository } from "../contracts/contract.repository.js";
+import { memberRepository } from "../members/member.repository.js";
+import { sendEmail } from "../utils/sendEmail.js";
 import { shippingRepository } from "./shipping.repository.js";
 import { shippingService } from "./shipping.service.js";
 import { trackingState } from "./shipping.constants.js";
+
+const SUPPORT_EMAIL = () =>
+  process.env.EMAIL_FROM || "support@thesneakersociety.com";
+
+const CANCELED_LABEL_ALERT_TEMPLATE = path.resolve(
+  __dirname,
+  "../emails/canceled_label_alert.html"
+);
 
 /**
  * POST /webhook/shippo — Shippo sends JSON (no HMAC; route security is the
@@ -54,11 +69,48 @@ const transition = async (contract, toStatus, event) => {
   });
 };
 
-const applyTrackUpdate = async (contract, leg, rawStatus) => {
-  if (!contract || contract.status === contractStatus.canceled) {
+const applyTrackUpdate = async (contract, leg, rawStatus, trackingNumber = null) => {
+  if (!contract) {
     return;
   }
   const state = shippingService.normalizeTrackingStatus(rawStatus);
+  if (contract.status === contractStatus.canceled) {
+    if (state === trackingState.inTransit || state === trackingState.delivered) {
+      const now = new Date();
+      const recorded =
+        typeof contractRepository.recordCanceledLabelScan === "function"
+          ? await contractRepository.recordCanceledLabelScan(contract._id, {
+              leg,
+              scanState: state,
+              trackingNumber,
+              now,
+            })
+          : null;
+      if (recorded) {
+        try {
+          await sendEmail(
+            `[Alert] Canceled label scanned (${contract.orderRef || contract._id})`,
+            SUPPORT_EMAIL(),
+            {
+              orderRef: contract.orderRef || "",
+              contractId: String(contract._id),
+              leg: leg || "unknown",
+              trackingNumber: trackingNumber || "unknown",
+              scanState: state,
+              scannedAt: now.toISOString(),
+            },
+            CANCELED_LABEL_ALERT_TEMPLATE
+          );
+        } catch (emailErr) {
+          console.error(
+            `[SHIPPING_HOOK] failed to send canceled label alert for contract ${contract._id}:`,
+            emailErr?.message || emailErr
+          );
+        }
+      }
+    }
+    return;
+  }
   if (leg === "inbound") {
     if (state === trackingState.inTransit) {
       await transition(contract, contractStatus.inboundShipped, contractEvent.inboundShipped);
@@ -129,6 +181,12 @@ const applyTrackUpdate = async (contract, leg, rawStatus) => {
       if (contract.status !== contractStatus.returnShipped) {
         return;
       }
+      const member = contract.memberId
+        ? await memberRepository.findById(contract.memberId)
+        : null;
+      const memberBanned = Boolean(
+        member && (member.isActive === false || member.suspendedAt || member.deletedAt)
+      );
       const update = {
         status: contractStatus.deliveredToUser,
         $push: {
@@ -140,7 +198,9 @@ const applyTrackUpdate = async (contract, leg, rawStatus) => {
           },
         },
       };
-      if (!contract.payoutEligibleAt) {
+      if (memberBanned) {
+        update.payoutStatus = payoutStatus.frozen;
+      } else if (!contract.payoutEligibleAt) {
         update.payoutEligibleAt = new Date(Date.now() + 72 * 60 * 60 * 1000);
       }
       await contractRepository.updateIfStatus(contract._id, contract.status, update);
@@ -200,7 +260,8 @@ export async function handleShippoWebhook(req, res, next) {
       await applyTrackUpdate(
         found.contract,
         found.leg,
-        data.tracking_status?.status || data.tracking_status || data.status
+        data.tracking_status?.status || data.tracking_status || data.status,
+        trackingNumber
       );
       return res.sendStatus(200);
     }

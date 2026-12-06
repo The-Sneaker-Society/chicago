@@ -79,6 +79,8 @@ export const contractEvent = Object.freeze({
   changeOrderCanceled: "CHANGE_ORDER_CANCELED",
   changeOrderExpired: "CHANGE_ORDER_EXPIRED",
   changeOrderLatePaymentRefunded: "CHANGE_ORDER_LATE_PAYMENT_REFUNDED",
+  canceledLabelScanned: "CANCELED_LABEL_SCANNED",
+  latePaymentRefunded: "LATE_PAYMENT_REFUNDED",
 });
 
 // Backwards-compat alias — prefer contractEvent in new code
@@ -215,4 +217,5 @@ export const contractErrors = Object.freeze({
   OUTBOUND_LABEL_IN_PROGRESS: "OUTBOUND_LABEL_IN_PROGRESS",
   RETURN_ADDRESS_LOCKED: "RETURN_ADDRESS_LOCKED",
   INVALID_RETURN_ADDRESS: "INVALID_RETURN_ADDRESS",
+  INBOUND_LABEL_UNAVAILABLE: "INBOUND_LABEL_UNAVAILABLE",
 });

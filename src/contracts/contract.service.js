@@ -145,6 +145,10 @@ const INTERNAL_DEBT_EVENTS = new Set([
   contractEvent.debtWrittenOff,
 ]);
 
+const INTERNAL_ADMIN_EVENTS = new Set([
+  contractEvent.canceledLabelScanned,
+]);
+
 const PUBLIC_TIMELINE_NOTES = Object.freeze({
   [contractEvent.disputeOpened]: "Dispute opened for review",
   [contractEvent.disputeResolved]: "Dispute closed",
@@ -165,6 +169,7 @@ const PUBLIC_TIMELINE_NOTES = Object.freeze({
   [contractEvent.changeOrderExpired]: "Change order expired",
   [contractEvent.changeOrderLatePaymentRefunded]:
     "Late change order payment automatically refunded",
+  [contractEvent.latePaymentRefunded]: "Late payment automatically refunded",
   [contractEvent.returnAddressUpdated]: "Return shipping address updated",
   [contractEvent.outboundLabelFailed]: "Return shipping label delayed",
 });
@@ -175,7 +180,9 @@ const isRedactedTimelineEvent = (eventName = "") =>
   eventName.startsWith("DEBT_") ||
   eventName.startsWith("CHARGEBACK_") ||
   eventName.startsWith("RETURN_FOR_REFUND_") ||
-  INTERNAL_DEBT_EVENTS.has(eventName);
+  eventName === contractEvent.latePaymentRefunded ||
+  INTERNAL_DEBT_EVENTS.has(eventName) ||
+  INTERNAL_ADMIN_EVENTS.has(eventName);
 
 const isAdminActor = (actor) =>
   typeof actor === "string" && actor.toLowerCase().startsWith("admin");
@@ -185,8 +192,12 @@ const sanitizeTimelineForParty = (timeline = []) => {
   for (const entry of timeline || []) {
     const event = entry?.event;
     if (!event) continue;
-    // Exclude internal debt accounting events from user/party dispute views.
-    if (INTERNAL_DEBT_EVENTS.has(event) || event.startsWith("DEBT_")) {
+    // Exclude internal debt accounting and admin-only alert events from user/party views.
+    if (
+      INTERNAL_DEBT_EVENTS.has(event) ||
+      INTERNAL_ADMIN_EVENTS.has(event) ||
+      event.startsWith("DEBT_")
+    ) {
       continue;
     }
     const date = entry.date ? new Date(entry.date).toISOString() : null;
@@ -202,15 +213,21 @@ const sanitizeTimelineForParty = (timeline = []) => {
 /**
  * GraphQL `Contract.timeline` view for non-admin callers. Same redaction rules
  * as sanitizeTimelineForParty (admin dispute memos → fixed public note, admin
- * actors and refund figures dropped, internal debt events removed) but keeps
- * the TimelineEvent shape so existing clients keep working.
+ * actors and refund figures dropped, internal debt & admin-only alert events
+ * removed) but keeps the TimelineEvent shape so existing clients keep working.
  */
 export const sanitizeTimelineForDisplay = (timeline = []) => {
   const result = [];
   for (const entry of timeline || []) {
     const event = entry?.event;
     if (!event) continue;
-    if (INTERNAL_DEBT_EVENTS.has(event) || event.startsWith("DEBT_")) continue;
+    if (
+      INTERNAL_DEBT_EVENTS.has(event) ||
+      INTERNAL_ADMIN_EVENTS.has(event) ||
+      event.startsWith("DEBT_")
+    ) {
+      continue;
+    }
     const redact = isRedactedTimelineEvent(event) || isAdminActor(entry.actor);
     result.push({
       event,
@@ -751,7 +768,7 @@ export const contractService = {
 
     const productName = buildShoeProductName(contract.shoeDetails);
 
-    const { url } = await createPaymentIntent(
+    const { url, id: sessionId } = await createPaymentIntent(
       stripeConnectAccountId,
       price,
       contractId.toString(),
@@ -767,6 +784,7 @@ export const contractService = {
       payoutAmount: payoutAmountCents / 100,
       status: contractStatus.priceProposed,
       $push: { timeline: { event: contractEvent.priceProposedByMember, date: new Date() } },
+      ...(sessionId ? { $addToSet: { activeCheckoutSessionIds: sessionId } } : {}),
     });
 
     return url;
@@ -1014,6 +1032,12 @@ export const contractService = {
       }
     );
 
+    if (session?.id) {
+      await contractRepository.updateById(contractId, {
+        $addToSet: { activeCheckoutSessionIds: session.id },
+      });
+    }
+
     // Supersede older pending proposal sessions so the itemized total is
     // the only payable link (same pattern as proposePriceInChat).
     if (contract.chatId) {
@@ -1109,6 +1133,13 @@ export const contractService = {
       "insurancePremiumActual",
       "addressSnapshot",
       "addressMismatch",
+      "activeCheckoutSessionIds",
+      "inboundLabelAccessedAt",
+      "inboundLabelAccessCount",
+      "inboundLabelRefundId",
+      "inboundLabelRefundStatus",
+      "canceledLabelAlert",
+      "canceledLabelScannedAt",
     ];
     const cleanData = { ...data };
     for (const key of DENYLIST) {
@@ -1185,6 +1216,9 @@ export const contractService = {
     }
 
     const member = await memberRepository.findById(contract.memberId);
+    if (member && (member.isActive === false || member.suspendedAt || member.deletedAt)) {
+      throw new Error(contractErrors.MEMBER_INACTIVE);
+    }
     if (!member?.stripeConnectAccountId) {
       throw new Error(contractErrors.MEMBER_STRIPE_NOT_CONNECTED);
     }
@@ -1629,6 +1663,15 @@ export const contractService = {
         if (fresh.status !== contractStatus.deliveredToUser) continue;
         if (fresh.payoutStatus !== payoutStatus.pending) continue;
         if (!fresh.payoutEligibleAt || new Date(fresh.payoutEligibleAt) > new Date(now)) continue;
+        const member = fresh.memberId
+          ? await memberRepository.findById(fresh.memberId)
+          : null;
+        if (member && (member.isActive === false || member.suspendedAt || member.deletedAt)) {
+          await contractRepository.updateById(fresh._id, {
+            payoutStatus: payoutStatus.frozen,
+          });
+          continue;
+        }
         await this.releasePayout(fresh._id);
         released += 1;
       } catch (e) {
@@ -1655,16 +1698,30 @@ export const contractService = {
       throw new Error(contractErrors.UNAUTHORIZED);
     }
     // Idempotent accept: a retried/double-clicked confirm after success is
-    // already paid — return true instead of erroring (releasePayout's
-    // pending guard would block a double transfer regardless).
+    // already paid (or completed with frozen payout) — return true instead of erroring.
     if (
       contract.status === contractStatus.completed &&
-      contract.payoutStatus === payoutStatus.paid
+      (contract.payoutStatus === payoutStatus.paid ||
+        contract.payoutStatus === payoutStatus.frozen)
     ) {
       return true;
     }
     if (contract.status !== contractStatus.deliveredToUser) {
       throw new Error(contractErrors.BAD_TRANSITION);
+    }
+    const member = contract.memberId
+      ? await memberRepository.findById(contract.memberId)
+      : null;
+    const memberBanned = Boolean(
+      member && (member.isActive === false || member.suspendedAt || member.deletedAt)
+    );
+    if (contract.payoutStatus === payoutStatus.frozen || memberBanned) {
+      await this.transitionTo(contractId, contractStatus.completed, {
+        timelinePayload: { event: contractEvent.contractCompleted, actor: "client" },
+        extraUpdates: { payoutStatus: payoutStatus.frozen },
+        expectedStatus: contractStatus.deliveredToUser,
+      });
+      return true;
     }
     await contractRepository.updateById(contractId, { payoutEligibleAt: new Date() });
     return await this.releasePayout(contractId);
@@ -1695,7 +1752,8 @@ export const contractService = {
     if (isAdmin) {
       allowed.push(
         contractStatus.returnShipped,
-        contractStatus.awaitingReturnForRefund
+        contractStatus.awaitingReturnForRefund,
+        contractStatus.underManualReview
       );
     }
     if (!allowed.includes(contract.status)) {
@@ -2400,120 +2458,486 @@ export const contractService = {
       throw new Error(contractErrors.CANCEL_NOT_ALLOWED);
     }
 
-    // Stage A: Pre-payment cancellation — expire active checkout sessions & cancel chat proposals
-    if (contract.chatId) {
-      const pendingProposals = await chatRepository.findPendingProposals(contract.chatId);
-      for (const proposal of pendingProposals) {
-        proposal.metadata = proposal.metadata || {};
-        proposal.metadata.status = "canceled";
-        await chatRepository.saveMessage(proposal);
-        if (proposal.metadata?.checkoutSessionId) {
-          try {
-            await expireCheckoutSession(proposal.metadata.checkoutSessionId);
-          } catch (e) {
-            // Session may already be expired or paid
+    const isReadyToShip = contract.status === contractStatus.readyToShip;
+    if (isReadyToShip) {
+      const claimed = await contractRepository.claimForResolution(
+        contract._id,
+        contractStatus.readyToShip
+      );
+      if (!claimed) {
+        throw new Error(contractErrors.CANCEL_NOT_ALLOWED);
+      }
+    }
+
+    let moneyMoved = false;
+    try {
+      // Stage A: Pre-payment cancellation — expire active checkout sessions & cancel chat proposals
+      const expiredSessionIds = new Set();
+      if (contract.chatId) {
+        const pendingProposals = (await chatRepository.findPendingProposals(contract.chatId)) || [];
+        for (const proposal of pendingProposals) {
+          proposal.metadata = proposal.metadata || {};
+          proposal.metadata.status = "canceled";
+          await chatRepository.saveMessage(proposal);
+          if (proposal.metadata?.checkoutSessionId) {
+            expiredSessionIds.add(proposal.metadata.checkoutSessionId);
+            try {
+              await expireCheckoutSession(proposal.metadata.checkoutSessionId);
+            } catch (e) {
+              // Session may already be expired or paid
+            }
+          }
+          if (publish) {
+            publish(`MESSAGE_UPDATED ${contract.chatId}`, {
+              messageUpdated: {
+                id: proposal._id,
+                chatId: proposal.chatId,
+                senderId: proposal.senderId,
+                content: proposal.content,
+                senderType: proposal.senderType,
+                type: proposal.type,
+                metadata: proposal.metadata,
+                createdAt: proposal.createdAt,
+              },
+            });
           }
         }
-        if (publish) {
-          publish(`MESSAGE_UPDATED ${contract.chatId}`, {
-            messageUpdated: {
-              id: proposal._id,
-              chatId: proposal.chatId,
-              senderId: proposal.senderId,
-              content: proposal.content,
-              senderType: proposal.senderType,
-              type: proposal.type,
-              metadata: proposal.metadata,
-              createdAt: proposal.createdAt,
-            },
-          });
+      }
+      for (const sessionId of contract.activeCheckoutSessionIds || []) {
+        if (!sessionId || expiredSessionIds.has(sessionId)) continue;
+        expiredSessionIds.add(sessionId);
+        try {
+          await expireCheckoutSession(sessionId);
+        } catch (e) {
+          // Session may already be expired or paid
         }
       }
-    }
 
-    const actor = ctx?.role || "client";
+      const actor = ctx?.role || "client";
 
-    // Auto-cancel any pending supplemental change orders on contract cancellation
-    await cancelPendingChangeOrdersForContract(contract, {
-      reason: "Auto-canceled due to contract cancellation",
-      actor,
-      publish,
-    });
-
-    let refundCents = 0;
-
-    // Stage B: Post-payment cancellation — gate auto-refund strictly to READY_TO_SHIP.
-    // Post-shipment admin cancels (INBOUND_SHIPPED, WORK_IN_PROGRESS, etc.) do NOT auto-refund
-    // service-minus-labels because member labor/materials must be reviewed manually per mid-flight policy.
-    if (contract.status === contractStatus.readyToShip && contract.stripePaymentIntentId) {
-      const hasLabels = Boolean(
-        contract.inboundShipmentId ||
-        contract.inboundTransactionId ||
-        contract.inboundLabelUrl ||
-        contract.outboundShipmentId ||
-        contract.outboundTransactionId ||
-        contract.outboundLabelUrl
-      );
-      // Deferred outbound means only the inbound label exists at this stage.
-      // Use the real purchased cost when recorded; older contracts that
-      // predate labelCostActual keep the legacy full-roundtrip deduction.
-      const labelCost =
-        Number(contract.labelCostActual) > 0
-          ? Number(contract.labelCostActual)
-          : hasLabels
-            ? (contract.shippingFee || 0) + (contract.insuranceFee || 0)
-            : 0;
-      const labelCostCents = Math.round(labelCost * 100);
-
-      let details = null;
-      try {
-        details = await getPaymentIntentDetails(contract.stripePaymentIntentId);
-      } catch (err) {
-        console.error("Failed to retrieve payment intent details:", err);
-      }
-
-      const totalPaidDollars =
-        (contract.proposedPrice ?? contract.price ?? 0) +
-        (contract.shippingFee || 0) +
-        (contract.insuranceFee || 0) +
-        (contract.taxFee || 0);
-      const totalPaidCents = details?.amountTotalCents ?? Math.round(totalPaidDollars * 100);
-      const stripeFeeCents = details?.feeCents ?? Math.round(totalPaidCents * 0.029 + 30);
-
-      refundCents = Math.max(0, totalPaidCents - labelCostCents - stripeFeeCents);
-
-      if (refundCents > 0) {
-        await refundContractPayment({
-          paymentIntentId: contract.stripePaymentIntentId,
-          amountCents: refundCents,
-          reason: "requested_by_customer",
-          contractId: contract._id,
-        });
-      }
-    }
-
-    const extraUpdates = {};
-    if (contract.stripePaymentIntentId) {
-      extraUpdates.payoutStatus = payoutStatus.canceled;
-      extraUpdates.payoutAmount = 0;
-      extraUpdates.platformFee = 0;
-      if (refundCents > 0) {
-        extraUpdates.refundedAmount = Math.round(refundCents) / 100;
-      }
-    }
-
-    await this.transitionTo(contract._id, contractStatus.canceled, {
-      isAdmin,
-      timelinePayload: {
-        event: contractEvent.contractCanceled,
-        reason,
+      // Auto-cancel any pending supplemental change orders on contract cancellation
+      await cancelPendingChangeOrdersForContract(contract, {
+        reason: "Auto-canceled due to contract cancellation",
         actor,
-        refundCents,
-      },
-      extraUpdates,
-    });
+        publish,
+      });
 
-    return true;
+      let refundCents = 0;
+
+      // Stage B: Post-payment cancellation — gate auto-refund strictly to READY_TO_SHIP.
+      // Post-shipment admin cancels (INBOUND_SHIPPED, WORK_IN_PROGRESS, etc.) do NOT auto-refund
+      // service-minus-labels because member labor/materials must be reviewed manually per mid-flight policy.
+      if (isReadyToShip && contract.stripePaymentIntentId) {
+        const hasLabels = Boolean(
+          contract.inboundShipmentId ||
+          contract.inboundTransactionId ||
+          contract.inboundLabelUrl ||
+          contract.outboundShipmentId ||
+          contract.outboundTransactionId ||
+          contract.outboundLabelUrl
+        );
+        // Deferred outbound means only the inbound label exists at this stage.
+        // Use the real purchased cost when recorded; older contracts that
+        // predate labelCostActual keep the legacy full-roundtrip deduction.
+        const labelCost =
+          Number(contract.labelCostActual) > 0
+            ? Number(contract.labelCostActual)
+            : hasLabels
+              ? (contract.shippingFee || 0) + (contract.insuranceFee || 0)
+              : 0;
+        const labelCostCents = Math.round(labelCost * 100);
+
+        let details = null;
+        try {
+          details = await getPaymentIntentDetails(contract.stripePaymentIntentId);
+        } catch (err) {
+          console.error("Failed to retrieve payment intent details:", err);
+        }
+
+        const totalPaidDollars =
+          (contract.proposedPrice ?? contract.price ?? 0) +
+          (contract.shippingFee || 0) +
+          (contract.insuranceFee || 0) +
+          (contract.taxFee || 0);
+        const totalPaidCents = details?.amountTotalCents ?? Math.round(totalPaidDollars * 100);
+        const stripeFeeCents = details?.feeCents ?? Math.round(totalPaidCents * 0.029 + 30);
+
+        refundCents = Math.max(0, totalPaidCents - labelCostCents - stripeFeeCents);
+
+        if (refundCents > 0) {
+          await refundContractPayment({
+            paymentIntentId: contract.stripePaymentIntentId,
+            amountCents: refundCents,
+            reason: "requested_by_customer",
+            contractId: contract._id,
+          });
+          moneyMoved = true;
+          if (typeof contractRepository.recordBaseRefund === "function") {
+            await contractRepository.recordBaseRefund(contract._id, refundCents);
+          }
+        }
+      }
+
+      const extraUpdates = {};
+      if (isReadyToShip) {
+        extraUpdates.disputeResolutionInProgress = false;
+      }
+      if (contract.stripePaymentIntentId) {
+        extraUpdates.payoutStatus = payoutStatus.canceled;
+        extraUpdates.payoutAmount = 0;
+        extraUpdates.platformFee = 0;
+        if (refundCents > 0) {
+          extraUpdates.refundedAmount = Math.round(refundCents) / 100;
+          extraUpdates.baseRefundedCents =
+            (Number(contract.baseRefundedCents) || 0) + refundCents;
+        }
+      }
+
+      await this.transitionTo(contract._id, contractStatus.canceled, {
+        isAdmin,
+        timelinePayload: {
+          event: contractEvent.contractCanceled,
+          reason,
+          actor,
+          refundCents,
+        },
+        extraUpdates,
+        ...(isReadyToShip
+          ? {
+              expectedStatus: contractStatus.readyToShip,
+              conflictError: contractErrors.CANCEL_NOT_ALLOWED,
+            }
+          : {}),
+      });
+
+      return true;
+    } catch (err) {
+      if (isReadyToShip && !moneyMoved) {
+        await contractRepository.releaseResolutionClaim(contract._id).catch(() => {});
+      }
+      throw err;
+    }
+  },
+
+  /**
+   * Admin-only ban cancellation helper for READY_TO_SHIP and pre-payment
+   * contracts:
+   * - Acquires atomic claimForResolution for READY_TO_SHIP before moving money.
+   * - When bannedPartyRole === "member" on READY_TO_SHIP: refunds 100% of
+   *   remaining captured funds via refundAcrossContractPayments + persistRefundedPi.
+   * - Requests async Shippo refund on unused inboundTransactionId (fail-safe).
+   * - Records unrecovered sunk costs as MemberLedgerEntry (Stripe fee + label
+   *   cost ONLY when Shippo refund failed/errored, never double-charging postage).
+   * - Atomically transitions to CANCELED and expires all checkout sessions,
+   *   pending chat proposals, and pending change orders.
+   */
+  async cancelContractForBan(
+    contractId,
+    { reason = "", bannedPartyRole = "member", adminActor } = {},
+    publish = null
+  ) {
+    const contract = await contractRepository.findById(contractId);
+    if (!contract) {
+      throw new Error(contractErrors.CONTRACT_NOT_FOUND);
+    }
+    if (
+      contract.status === contractStatus.canceled ||
+      contract.status === contractStatus.completed
+    ) {
+      throw new Error(contractErrors.ALREADY_CANCELED);
+    }
+
+    const prePaymentStatuses = [
+      contractStatus.pendingReview,
+      contractStatus.priceProposed,
+      contractStatus.awaitingPayment,
+    ];
+    const isPrePayment = prePaymentStatuses.includes(contract.status);
+    const isReadyToShip = contract.status === contractStatus.readyToShip;
+    if (!isPrePayment && !isReadyToShip) {
+      throw new Error(contractErrors.CANCEL_NOT_ALLOWED);
+    }
+
+    if (isReadyToShip) {
+      const claimed = await contractRepository.claimForResolution(
+        contract._id,
+        contractStatus.readyToShip
+      );
+      if (!claimed) {
+        throw new Error(contractErrors.CANCEL_NOT_ALLOWED);
+      }
+    }
+
+    const actor = adminActor || "admin";
+    const cancelReason = reason || "Canceled due to account suspension";
+    const expectedStatus = contract.status;
+    let moneyMoved = false;
+
+    try {
+      let totalRefundedCents = 0;
+      let inboundLabelRefundId = null;
+      let inboundLabelRefundStatus = null;
+      let shippoRefundFailed = false;
+      let sunkCostCents = 0;
+      let unrecoveredLabelCents = 0;
+
+      if (isReadyToShip) {
+        let details = null;
+        if (contract.stripePaymentIntentId) {
+          try {
+            details = await getPaymentIntentDetails(contract.stripePaymentIntentId);
+          } catch (err) {
+            console.error("Failed to retrieve payment intent details:", err);
+          }
+        }
+        const totalPaidDollars =
+          (contract.proposedPrice ?? contract.price ?? 0) +
+          (contract.shippingFee || 0) +
+          (contract.insuranceFee || 0) +
+          (contract.taxFee || 0);
+        const totalPaidCents =
+          details?.amountTotalCents ??
+          (contract.baseCapturedCents != null && Number.isFinite(Number(contract.baseCapturedCents))
+            ? Number(contract.baseCapturedCents)
+            : Math.round(totalPaidDollars * 100));
+        const stripeFeeCents =
+          details?.feeCents ??
+          (totalPaidCents > 0 ? Math.round(totalPaidCents * 0.029 + 30) : 0);
+
+        const hasLabels = Boolean(
+          contract.inboundShipmentId ||
+          contract.inboundTransactionId ||
+          contract.inboundLabelUrl ||
+          contract.outboundShipmentId ||
+          contract.outboundTransactionId ||
+          contract.outboundLabelUrl
+        );
+        const labelCost =
+          Number(contract.labelCostActual) > 0
+            ? Number(contract.labelCostActual)
+            : hasLabels
+              ? (contract.shippingFee || 0) + (contract.insuranceFee || 0)
+              : 0;
+        const labelCostCents = Math.round(labelCost * 100);
+
+        if (bannedPartyRole === "member") {
+          if (hasRefundablePayment(contract)) {
+            const refundRes = await refundAcrossContractPayments({
+              contract,
+              amountCents: null,
+              reason: "requested_by_customer",
+              metadata: {
+                banCancel: "true",
+                bannedPartyRole: "member",
+                ...(reason ? { adminReason: String(reason).slice(0, 500) } : {}),
+              },
+              idempotencyPrefix: `ban_cancel_refund_${contract._id}`,
+              onPiRefunded: async (target, sliceCents, refund) => {
+                moneyMoved = true;
+                await persistRefundedPi(contract._id, target, sliceCents, refund);
+              },
+            });
+            totalRefundedCents = refundRes?.totalRefundedCents || 0;
+          }
+        } else if (hasRefundablePayment(contract)) {
+          const clientRefundCents = Math.max(
+            0,
+            totalPaidCents - labelCostCents - stripeFeeCents
+          );
+          if (clientRefundCents > 0) {
+            const refundRes = await refundAcrossContractPayments({
+              contract,
+              amountCents: clientRefundCents,
+              reason: "requested_by_customer",
+              metadata: {
+                banCancel: "true",
+                bannedPartyRole: String(bannedPartyRole || "client"),
+                ...(reason ? { adminReason: String(reason).slice(0, 500) } : {}),
+              },
+              idempotencyPrefix: `ban_cancel_refund_${contract._id}`,
+              onPiRefunded: async (target, sliceCents, refund) => {
+                moneyMoved = true;
+                await persistRefundedPi(contract._id, target, sliceCents, refund);
+              },
+            });
+            totalRefundedCents = refundRes?.totalRefundedCents || clientRefundCents;
+          }
+        }
+
+        // Fail-safe Shippo refund for unused inbound label
+        if (contract.inboundTransactionId) {
+          try {
+            const labelRefund = await shippingService.refundLabel(
+              contract.inboundTransactionId
+            );
+            inboundLabelRefundId = labelRefund?.id || null;
+            const rawStatus = String(labelRefund?.status || "QUEUED").toUpperCase();
+            if (rawStatus === "SUCCESS") {
+              inboundLabelRefundStatus = "SUCCESS";
+            } else if (rawStatus === "ERROR" || rawStatus === "FAILED") {
+              inboundLabelRefundStatus = "FAILED";
+              shippoRefundFailed = true;
+            } else {
+              inboundLabelRefundStatus = "QUEUED";
+            }
+          } catch (shippoErr) {
+            console.error(
+              `[BAN_CANCEL] Shippo refund failed for contract ${contract._id} txn ${contract.inboundTransactionId}:`,
+              shippoErr?.message || shippoErr
+            );
+            inboundLabelRefundStatus = "FAILED";
+            shippoRefundFailed = true;
+          }
+        }
+
+        if (bannedPartyRole === "member") {
+          unrecoveredLabelCents = shippoRefundFailed ? labelCostCents : 0;
+          sunkCostCents = Math.max(0, stripeFeeCents + unrecoveredLabelCents);
+        }
+      }
+
+      const extraUpdates = {};
+      if (isReadyToShip) {
+        extraUpdates.disputeResolutionInProgress = false;
+      }
+      if (inboundLabelRefundId) {
+        extraUpdates.inboundLabelRefundId = inboundLabelRefundId;
+      }
+      if (inboundLabelRefundStatus) {
+        extraUpdates.inboundLabelRefundStatus = inboundLabelRefundStatus;
+      }
+      if (contract.stripePaymentIntentId || totalRefundedCents > 0) {
+        extraUpdates.payoutStatus = payoutStatus.canceled;
+        extraUpdates.payoutAmount = 0;
+        extraUpdates.platformFee = 0;
+        if (totalRefundedCents > 0) {
+          extraUpdates.refundedAmount = Math.round(totalRefundedCents) / 100;
+        }
+      }
+
+      await this.transitionTo(contract._id, contractStatus.canceled, {
+        isAdmin: true,
+        timelinePayload: {
+          event: contractEvent.contractCanceled,
+          reason: cancelReason,
+          actor,
+          refundCents: totalRefundedCents,
+        },
+        extraUpdates,
+        expectedStatus,
+        conflictError: contractErrors.CANCEL_NOT_ALLOWED,
+      });
+
+      // Expire active checkout sessions & cancel pending chat proposals
+      const expiredSessionIds = new Set();
+      if (contract.chatId && typeof chatRepository.findPendingProposals === "function") {
+        const pendingProposals =
+          (await chatRepository.findPendingProposals(contract.chatId)) || [];
+        for (const proposal of pendingProposals) {
+          proposal.metadata = proposal.metadata || {};
+          proposal.metadata.status = "canceled";
+          if (typeof chatRepository.saveMessage === "function") {
+            await chatRepository.saveMessage(proposal);
+          }
+          if (proposal.metadata?.checkoutSessionId) {
+            expiredSessionIds.add(proposal.metadata.checkoutSessionId);
+            try {
+              await expireCheckoutSession(proposal.metadata.checkoutSessionId);
+            } catch (e) {
+              // Session may already be expired or paid
+            }
+          }
+          if (publish) {
+            publish(`MESSAGE_UPDATED ${contract.chatId}`, {
+              messageUpdated: toMessagePayload(proposal),
+            });
+          }
+        }
+      }
+      for (const sessionId of contract.activeCheckoutSessionIds || []) {
+        if (!sessionId || expiredSessionIds.has(sessionId)) continue;
+        expiredSessionIds.add(sessionId);
+        try {
+          await expireCheckoutSession(sessionId);
+        } catch (e) {
+          // Session may already be expired or paid
+        }
+      }
+
+      await cancelPendingChangeOrdersForContract(contract, {
+        reason: cancelReason,
+        actor,
+        publish,
+      });
+
+      if (
+        isReadyToShip &&
+        bannedPartyRole === "member" &&
+        contract.memberId &&
+        sunkCostCents > 0
+      ) {
+        try {
+          await memberLedgerRepository.create({
+            memberId: contract.memberId,
+            contractId: contract._id,
+            orderRef: contract.orderRef || undefined,
+            type: ledgerEntryType.other,
+            amountCents: sunkCostCents,
+            settledCents: 0,
+            reason:
+              shippoRefundFailed && unrecoveredLabelCents > 0
+                ? `Ban cancellation sunk costs (Stripe fee + unrecovered shipping label): ${cancelReason}`
+                : `Ban cancellation sunk costs (non-refundable Stripe fee): ${cancelReason}`,
+            createdBy: actor,
+            status: ledgerEntryStatus.outstanding,
+          });
+        } catch (ledgerErr) {
+          console.error(
+            `[BAN_CANCEL] failed to record member ledger debt for contract ${contract._id}:`,
+            ledgerErr?.message || ledgerErr
+          );
+        }
+      }
+
+      return true;
+    } catch (err) {
+      if (isReadyToShip && !moneyMoved) {
+        await contractRepository.releaseResolutionClaim(contract._id).catch(() => {});
+      }
+      throw err;
+    }
+  },
+
+  /**
+   * Tracked client access to the inbound shipping label. Verifies client
+   * ownership, READY_TO_SHIP status, label presence, and that neither party is
+   * banned, then atomically records first access time & increments access count.
+   */
+  async accessInboundLabel(contractId, ctx) {
+    const clientDbId = ctx?.dbUser?._id;
+    const contract = clientDbId
+      ? await contractRepository.findByIdForParty(contractId, clientDbId)
+      : null;
+    if (!contract || String(contract.clientId) !== String(clientDbId)) {
+      throw new Error(contractErrors.CONTRACT_NOT_FOUND);
+    }
+    if (
+      contract.status !== contractStatus.readyToShip ||
+      !contract.inboundLabelUrl
+    ) {
+      throw new Error(contractErrors.INBOUND_LABEL_UNAVAILABLE);
+    }
+    const [member, client] = await Promise.all([
+      contract.memberId ? memberRepository.findById(contract.memberId) : null,
+      contract.clientId ? userRepository.findById(contract.clientId) : null,
+    ]);
+    const isBanned = (doc) =>
+      Boolean(doc && (doc.isActive === false || doc.suspendedAt || doc.deletedAt));
+    if (isBanned(member) || isBanned(client)) {
+      throw new Error(contractErrors.INBOUND_LABEL_UNAVAILABLE);
+    }
+    await contractRepository.recordInboundLabelAccess(contract._id, new Date());
+    return contract.inboundLabelUrl;
   },
 
   async getContractMember(memberId) {
