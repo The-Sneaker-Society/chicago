@@ -232,6 +232,9 @@ const Mutation = {
         price
       );
     } catch (e) {
+      if (e.message === contractErrors.INVALID_TRANSITION) {
+        throw new UserInputError("Cannot propose price on a closed contract");
+      }
       throw new Error(e);
     }
   }),
@@ -627,6 +630,7 @@ const Mutation = {
         banUser: args.banUser,
         reason: args.reason,
         adminActor,
+        publish,
       });
     } catch (e) {
       if (e.message === contractErrors.CONTRACT_NOT_FOUND) {
@@ -646,6 +650,7 @@ const Mutation = {
         banMember: args.banMember,
         reason: args.reason,
         adminActor,
+        publish,
       });
     } catch (e) {
       if (e.message === contractErrors.CONTRACT_NOT_FOUND) {
@@ -680,6 +685,7 @@ const Mutation = {
         banMember: args.banMember,
         reason: args.reason,
         adminActor,
+        publish,
       });
     } catch (e) {
       if (e.message === contractErrors.CONTRACT_NOT_FOUND) {
@@ -738,6 +744,7 @@ const Mutation = {
         banMember: args.banMember,
         reason: args.reason,
         adminActor,
+        publish,
       });
     } catch (e) {
       if (e.message === contractErrors.CONTRACT_NOT_FOUND) {
@@ -762,6 +769,7 @@ const Mutation = {
         banMember: args.banMember,
         reason: args.reason,
         adminActor,
+        publish,
       });
     } catch (e) {
       if (e.message === contractErrors.CONTRACT_NOT_FOUND) {
@@ -786,6 +794,7 @@ const Mutation = {
       const adminActor = `admin:${ctx.userId}`;
       return await contractService.completeReturnForRefund(args.contractId, {
         adminActor,
+        publish,
       });
     } catch (e) {
       if (e.message === contractErrors.CONTRACT_NOT_FOUND) {
@@ -982,6 +991,14 @@ const Contract = {
     if (ctx?.role === "admin") {
       return parent.inboundLabelUrl;
     }
+    const isOwningClient =
+      ctx?.role === "client" &&
+      ctx?.dbUser?._id != null &&
+      parent?.clientId != null &&
+      String(ctx.dbUser._id) === String(parent.clientId);
+    if (!isOwningClient) {
+      return null;
+    }
     const redactedStatuses = [
       contractStatus.canceled,
       contractStatus.underManualReview,
@@ -1001,16 +1018,20 @@ const Contract = {
     }
     return parent.inboundLabelUrl;
   },
-  inboundLabelAccessedAt(parent) {
+  inboundLabelAccessedAt(parent, args, ctx) {
+    if (ctx?.role !== "admin") return null;
     return toIsoOrNull(parent?.inboundLabelAccessedAt);
   },
-  inboundLabelAccessCount(parent) {
+  inboundLabelAccessCount(parent, args, ctx) {
+    if (ctx?.role !== "admin") return null;
     return parent?.inboundLabelAccessCount ?? 0;
   },
-  canceledLabelAlert(parent) {
+  canceledLabelAlert(parent, args, ctx) {
+    if (ctx?.role !== "admin") return null;
     return Boolean(parent?.canceledLabelAlert);
   },
-  canceledLabelScannedAt(parent) {
+  canceledLabelScannedAt(parent, args, ctx) {
+    if (ctx?.role !== "admin") return null;
     return toIsoOrNull(parent?.canceledLabelScannedAt);
   },
   changeOrders(parent) {

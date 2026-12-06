@@ -319,4 +319,42 @@ describe("moderation/banContainment.sweepContractsOnBan", () => {
       frozenPayouts: [],
     });
   });
+
+  test("isolates per-contract errors so one failing contract does not abort subsequent containment sweeps", async () => {
+    const errSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    const failingUnpaid = {
+      _id: "c_fail_1",
+      status: contractStatus.priceProposed,
+      chatId: "chat_boom",
+    };
+    const healthyDelivered = {
+      _id: "c_ok_2",
+      status: contractStatus.deliveredToUser,
+      payoutStatus: payoutStatus.pending,
+      memberId: "m1",
+      clientId: "u1",
+    };
+
+    contractRepository.findForParty.mockResolvedValue([failingUnpaid, healthyDelivered]);
+    contractRepository.updateIfStatus.mockResolvedValue({
+      ...failingUnpaid,
+      status: contractStatus.canceled,
+    });
+    chatRepository.findPendingProposals.mockRejectedValueOnce(new Error("DB timeout on chat"));
+    contractRepository.freezePendingPayout.mockResolvedValue({
+      ...healthyDelivered,
+      payoutStatus: payoutStatus.frozen,
+    });
+
+    const res = await sweepContractsOnBan({
+      partyId: "m1",
+      partyRole: "member",
+      adminActor: "admin:1",
+    });
+
+    expect(res.canceledContracts).toEqual(["c_fail_1"]);
+    expect(res.frozenPayouts).toEqual(["c_ok_2"]);
+    expect(contractRepository.freezePendingPayout).toHaveBeenCalledWith("c_ok_2");
+    errSpy.mockRestore();
+  });
 });

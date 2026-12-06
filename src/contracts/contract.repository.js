@@ -89,6 +89,18 @@ export const contractRepository = {
     );
   },
 
+  async updateIfStatusUnlocked(id, expectedStatus, updates, options = {}) {
+    return await ContractModel.findOneAndUpdate(
+      {
+        _id: id,
+        status: expectedStatus,
+        disputeResolutionInProgress: { $ne: true },
+      },
+      updates,
+      { new: true, ...options }
+    );
+  },
+
   /**
    * Atomic pre-Stripe claim: acquires an exclusive in-flight resolution lock
    * while the contract is still in `expectedStatus`. Prevents competing
@@ -380,9 +392,11 @@ export const contractRepository = {
     contractId,
     { leg, scanState, trackingNumber, now = new Date() } = {}
   ) {
+    const safeLeg = String(leg || "shipping");
+    const escapedLeg = safeLeg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const safeState = String(scanState || "unknown");
     const escapedState = safeState.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const reason = `Canceled contract ${leg || "shipping"} label scanned (${safeState}${
+    const reason = `Canceled contract ${safeLeg} label scanned (${safeState}${
       trackingNumber ? `, tracking ${trackingNumber}` : ""
     })`;
     await ContractModel.findOneAndUpdate(
@@ -401,7 +415,7 @@ export const contractRepository = {
           $not: {
             $elemMatch: {
               event: contractEvent.canceledLabelScanned,
-              reason: { $regex: `\\(${escapedState}` },
+              reason: { $regex: `${escapedLeg} label scanned \\(${escapedState}` },
             },
           },
         },

@@ -257,6 +257,7 @@ describe("handleShippoWebhook manual-review / completed guards", () => {
     jest.clearAllMocks();
     contractRepository.updateById.mockResolvedValue({});
     contractRepository.updateIfStatus.mockResolvedValue({});
+    contractRepository.updateIfStatusUnlocked.mockResolvedValue({});
     res = { status: jest.fn().mockReturnThis(), send: jest.fn(), sendStatus: jest.fn() };
     logSpy = jest.spyOn(console, "log").mockImplementation(() => {});
   });
@@ -343,11 +344,26 @@ describe("handleShippoWebhook manual-review / completed guards", () => {
 
     it("still advances normal in-flight contracts", async () => {
       await track({ _id: "c1", status: contractStatus.readyToShip, timeline: [] }, "inbound", "in_transit");
-      expect(contractRepository.updateIfStatus).toHaveBeenCalledWith(
+      expect(contractRepository.updateIfStatusUnlocked).toHaveBeenCalledWith(
         "c1",
         contractStatus.readyToShip,
         expect.objectContaining({ status: contractStatus.inboundShipped })
       );
+    });
+
+    it("is a no-op when contract.disputeResolutionInProgress is true", async () => {
+      await track(
+        {
+          _id: "c1",
+          status: contractStatus.readyToShip,
+          disputeResolutionInProgress: true,
+          timeline: [],
+        },
+        "inbound",
+        "in_transit"
+      );
+      expect(contractRepository.updateIfStatusUnlocked).not.toHaveBeenCalled();
+      expect(contractRepository.updateIfStatus).not.toHaveBeenCalled();
     });
   });
 

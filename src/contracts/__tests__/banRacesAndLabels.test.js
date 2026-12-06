@@ -21,6 +21,7 @@ import {
   ledgerEntryType,
   ledgerEntryStatus,
 } from "../../member-ledger/member-ledger.constants.js";
+import { chatErrors } from "../../chat/chat.constants.js";
 
 jest.mock("../contract.repository.js");
 jest.mock("../../models/Contract.model.js", () => ({
@@ -186,13 +187,11 @@ describe("Ticket 2 — Ban Flow Races, Refunds & Inbound Label Controls", () => 
         suspendedAt: new Date(),
         stripeConnectAccountId: "acct_1",
       });
-      contractRepository.updateById.mockResolvedValue({});
+      contractRepository.freezePendingPayout.mockResolvedValue({ ...due, payoutStatus: payoutStatus.frozen });
 
       const result = await contractService.autoReleasePayouts(new Date());
       expect(result).toEqual({ checked: 1, released: 0, failed: [] });
-      expect(contractRepository.updateById).toHaveBeenCalledWith("c_due_ban", {
-        payoutStatus: payoutStatus.frozen,
-      });
+      expect(contractRepository.freezePendingPayout).toHaveBeenCalledWith("c_due_ban");
       expect(stripeService.releasePayoutToMember).not.toHaveBeenCalled();
     });
 
@@ -513,7 +512,23 @@ describe("Ticket 2 — Ban Flow Races, Refunds & Inbound Label Controls", () => 
         )
       ).resolves.toBeNull();
 
-      // Active non-admin in READY_TO_SHIP gets URL
+      // Counterparty member and other clients always get null for inboundLabelUrl
+      await expect(
+        contractResolvers.Contract.inboundLabelUrl(
+          base,
+          {},
+          { role: "member", dbUser: { _id: "m1" } }
+        )
+      ).resolves.toBeNull();
+      await expect(
+        contractResolvers.Contract.inboundLabelUrl(
+          base,
+          {},
+          { role: "client", dbUser: { _id: "u_other" } }
+        )
+      ).resolves.toBeNull();
+
+      // Active owning client in READY_TO_SHIP gets URL
       memberRepository.findById.mockResolvedValueOnce({ _id: "m1", isActive: true });
       userRepository.findById.mockResolvedValueOnce({ _id: "u1", isActive: true });
       await expect(
@@ -524,18 +539,41 @@ describe("Ticket 2 — Ban Flow Races, Refunds & Inbound Label Controls", () => 
         )
       ).resolves.toBe("https://label.test/in.pdf");
 
-      // Field resolvers for tracking timestamps & alert flags
+      // Tracking timestamps & alert flags are strictly admin-only
       const d = new Date("2026-12-06T12:00:00Z");
-      expect(contractResolvers.Contract.inboundLabelAccessedAt({ inboundLabelAccessedAt: d })).toBe(
-        "2026-12-06T12:00:00.000Z"
-      );
-      expect(contractResolvers.Contract.inboundLabelAccessCount({})).toBe(0);
-      expect(contractResolvers.Contract.inboundLabelAccessCount({ inboundLabelAccessCount: 3 })).toBe(3);
-      expect(contractResolvers.Contract.canceledLabelAlert({})).toBe(false);
-      expect(contractResolvers.Contract.canceledLabelAlert({ canceledLabelAlert: true })).toBe(true);
-      expect(contractResolvers.Contract.canceledLabelScannedAt({ canceledLabelScannedAt: d })).toBe(
-        "2026-12-06T12:00:00.000Z"
-      );
+      const adminCtx = { role: "admin" };
+      const clientCtx = { role: "client", dbUser: { _id: "u1" } };
+      const memberCtx = { role: "member", dbUser: { _id: "m1" } };
+
+      expect(
+        contractResolvers.Contract.inboundLabelAccessedAt({ inboundLabelAccessedAt: d }, {}, adminCtx)
+      ).toBe("2026-12-06T12:00:00.000Z");
+      expect(contractResolvers.Contract.inboundLabelAccessCount({}, {}, adminCtx)).toBe(0);
+      expect(
+        contractResolvers.Contract.inboundLabelAccessCount({ inboundLabelAccessCount: 3 }, {}, adminCtx)
+      ).toBe(3);
+      expect(contractResolvers.Contract.canceledLabelAlert({}, {}, adminCtx)).toBe(false);
+      expect(
+        contractResolvers.Contract.canceledLabelAlert({ canceledLabelAlert: true }, {}, adminCtx)
+      ).toBe(true);
+      expect(
+        contractResolvers.Contract.canceledLabelScannedAt({ canceledLabelScannedAt: d }, {}, adminCtx)
+      ).toBe("2026-12-06T12:00:00.000Z");
+
+      for (const nonAdmin of [clientCtx, memberCtx, {}, undefined]) {
+        expect(
+          contractResolvers.Contract.inboundLabelAccessedAt({ inboundLabelAccessedAt: d }, {}, nonAdmin)
+        ).toBeNull();
+        expect(
+          contractResolvers.Contract.inboundLabelAccessCount({ inboundLabelAccessCount: 3 }, {}, nonAdmin)
+        ).toBeNull();
+        expect(
+          contractResolvers.Contract.canceledLabelAlert({ canceledLabelAlert: true }, {}, nonAdmin)
+        ).toBeNull();
+        expect(
+          contractResolvers.Contract.canceledLabelScannedAt({ canceledLabelScannedAt: d }, {}, nonAdmin)
+        ).toBeNull();
+      }
     });
 
     test("accessInboundLabel mutation tracks access for owning client and blocks unavailable/banned/non-client callers", async () => {
@@ -705,7 +743,7 @@ describe("Ticket 2 — Ban Flow Races, Refunds & Inbound Label Controls", () => 
             $not: {
               $elemMatch: {
                 event: contractEvent.canceledLabelScanned,
-                reason: { $regex: "\\(in_transit" },
+                reason: { $regex: "inbound label scanned \\(in_transit" },
               },
             },
           },
@@ -719,6 +757,35 @@ describe("Ticket 2 — Ban Flow Races, Refunds & Inbound Label Controls", () => 
             }),
           },
         }),
+        { new: true }
+      );
+
+      // Separate leg (outbound) with same scanState must use outbound-scoped regex so it isn't deduplicated
+      ContractModel.findOneAndUpdate.mockClear();
+      ContractModel.findOneAndUpdate
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ _id: "c1", canceledLabelAlert: true });
+
+      await realRepo.recordCanceledLabelScan("c1", {
+        leg: "outbound",
+        scanState: "in_transit",
+        trackingNumber: "TRK_OUT_1",
+        now,
+      });
+
+      expect(ContractModel.findOneAndUpdate).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          timeline: {
+            $not: {
+              $elemMatch: {
+                event: contractEvent.canceledLabelScanned,
+                reason: { $regex: "outbound label scanned \\(in_transit" },
+              },
+            },
+          },
+        }),
+        expect.any(Object),
         { new: true }
       );
     });
@@ -750,6 +817,197 @@ describe("Ticket 2 — Ban Flow Races, Refunds & Inbound Label Controls", () => 
         "outbound",
         expect.objectContaining({ transactionId: "txn_umr" })
       );
+    });
+  });
+
+  describe("Additional ban-cancel edge cases & canceled chat/price guards", () => {
+    beforeEach(() => jest.clearAllMocks());
+
+    test("cancelContractForBan with bannedPartyRole='client' on READY_TO_SHIP deducts label + Stripe fee and creates NO MemberLedgerEntry", async () => {
+      const readyContract = {
+        _id: "c_cli_ban",
+        clientId: "u_banned",
+        memberId: "m_ok",
+        status: contractStatus.readyToShip,
+        stripePaymentIntentId: "pi_cli_1",
+        price: 200,
+        shippingFee: 20,
+        insuranceFee: 5,
+        taxFee: 0,
+        labelCostActual: 15,
+        inboundTransactionId: "txn_in_cli",
+        changeOrders: [],
+      };
+      contractRepository.findById.mockResolvedValue(readyContract);
+      contractRepository.claimForResolution.mockResolvedValue(readyContract);
+      stripeService.getPaymentIntentDetails.mockResolvedValue({
+        amountTotalCents: 22500,
+        feeCents: 700,
+      });
+      stripeService.refundContractPayment.mockResolvedValue({ id: "re_cli_1" });
+      shippingService.refundLabel.mockResolvedValue({ status: "SUCCESS" });
+      contractRepository.updateIfStatus.mockResolvedValue({
+        ...readyContract,
+        status: contractStatus.canceled,
+      });
+
+      const res = await contractService.cancelContractForBan("c_cli_ban", {
+        bannedPartyRole: "client",
+        adminActor: "admin:1",
+        reason: "Client fraud",
+      });
+
+      expect(res).toBe(true);
+      // 22500 - 1500 (label) - 700 (Stripe fee) = 20300 cents
+      expect(stripeService.refundContractPayment).toHaveBeenCalledWith(
+        expect.objectContaining({
+          paymentIntentId: "pi_cli_1",
+          amountCents: 20300,
+          reason: "requested_by_customer",
+          contractId: "c_cli_ban",
+        })
+      );
+      expect(memberLedgerRepository.create).not.toHaveBeenCalled();
+    });
+
+    test("cancelContractForBan throws CANCEL_NOT_ALLOWED on claim failure, releases claim on pre-money error, and holds claim on post-money error", async () => {
+      const readyContract = {
+        _id: "c_claim_1",
+        clientId: "u1",
+        memberId: "m1",
+        status: contractStatus.readyToShip,
+        stripePaymentIntentId: "pi_cl_1",
+        price: 100,
+        changeOrders: [],
+      };
+
+      // 1. Claim fails
+      contractRepository.findById.mockResolvedValue(readyContract);
+      contractRepository.claimForResolution.mockResolvedValueOnce(null);
+      await expect(
+        contractService.cancelContractForBan("c_claim_1", { bannedPartyRole: "member" })
+      ).rejects.toThrow(contractErrors.CANCEL_NOT_ALLOWED);
+
+      // 2. Error before any money moves -> releases claim
+      contractRepository.claimForResolution.mockResolvedValueOnce(readyContract);
+      stripeService.getPaymentIntentDetails.mockResolvedValue({ amountTotalCents: 10000, feeCents: 320 });
+      stripeService.refundContractPayment.mockRejectedValueOnce(new Error("Stripe unavailable"));
+      contractRepository.releaseResolutionClaim.mockResolvedValue({});
+      await expect(
+        contractService.cancelContractForBan("c_claim_1", { bannedPartyRole: "member" })
+      ).rejects.toThrow("Stripe unavailable");
+      expect(contractRepository.releaseResolutionClaim).toHaveBeenCalledWith("c_claim_1");
+
+      // 3. Error AFTER money moved -> holds claim (no release)
+      contractRepository.releaseResolutionClaim.mockClear();
+      contractRepository.claimForResolution.mockResolvedValueOnce(readyContract);
+      stripeService.refundContractPayment.mockResolvedValueOnce({ id: "re_ok_1" });
+      contractRepository.updateIfStatus.mockResolvedValueOnce(null);
+      await expect(
+        contractService.cancelContractForBan("c_claim_1", { bannedPartyRole: "member" })
+      ).rejects.toThrow(contractErrors.CANCEL_NOT_ALLOWED);
+      expect(contractRepository.releaseResolutionClaim).not.toHaveBeenCalled();
+    });
+
+    test("cancelContractForBan handles Shippo non-throwing ERROR vs SUCCESS refund statuses accurately", async () => {
+      const readyContract = {
+        _id: "c_shp_stat",
+        clientId: "u1",
+        memberId: "m_banned",
+        status: contractStatus.readyToShip,
+        stripePaymentIntentId: "pi_shp_1",
+        price: 150,
+        labelCostActual: 18,
+        inboundTransactionId: "txn_shp_1",
+        changeOrders: [],
+      };
+
+      // Case A: Shippo returns non-throwing ERROR -> marks FAILED and adds unrecovered label cost ($18 = 1800c) to debt
+      contractRepository.findById.mockResolvedValue(readyContract);
+      contractRepository.claimForResolution.mockResolvedValue(readyContract);
+      stripeService.getPaymentIntentDetails.mockResolvedValue({ amountTotalCents: 15000, feeCents: 465 });
+      stripeService.refundContractPayment.mockResolvedValue({ id: "re_shp_err" });
+      shippingService.refundLabel.mockResolvedValueOnce({ id: "ref_err", status: "ERROR" });
+      contractRepository.updateIfStatus.mockResolvedValue({ ...readyContract, status: contractStatus.canceled });
+      memberLedgerRepository.create.mockResolvedValue({});
+
+      await contractService.cancelContractForBan("c_shp_stat", { bannedPartyRole: "member" });
+
+      expect(contractRepository.updateIfStatus).toHaveBeenCalledWith(
+        "c_shp_stat",
+        contractStatus.readyToShip,
+        expect.objectContaining({
+          inboundLabelRefundStatus: "FAILED",
+        })
+      );
+      // 465 Stripe fee + 1800 unrecovered label = 2265 cents
+      expect(memberLedgerRepository.create).toHaveBeenCalledWith(
+        expect.objectContaining({ amountCents: 2265 })
+      );
+
+      // Case B: Shippo returns SUCCESS -> marks SUCCESS and charges Stripe fee only (465c)
+      jest.clearAllMocks();
+      contractRepository.findById.mockResolvedValue(readyContract);
+      contractRepository.claimForResolution.mockResolvedValue(readyContract);
+      stripeService.getPaymentIntentDetails.mockResolvedValue({ amountTotalCents: 15000, feeCents: 465 });
+      stripeService.refundContractPayment.mockResolvedValue({ id: "re_shp_ok" });
+      shippingService.refundLabel.mockResolvedValueOnce({ id: "ref_ok", status: "SUCCESS" });
+      contractRepository.updateIfStatus.mockResolvedValue({ ...readyContract, status: contractStatus.canceled });
+      memberLedgerRepository.create.mockResolvedValue({});
+
+      await contractService.cancelContractForBan("c_shp_stat", { bannedPartyRole: "member" });
+
+      expect(contractRepository.updateIfStatus).toHaveBeenCalledWith(
+        "c_shp_stat",
+        contractStatus.readyToShip,
+        expect.objectContaining({
+          inboundLabelRefundId: "ref_ok",
+          inboundLabelRefundStatus: "SUCCESS",
+        })
+      );
+      expect(memberLedgerRepository.create).toHaveBeenCalledWith(
+        expect.objectContaining({ amountCents: 465 })
+      );
+    });
+
+    test("chatService.createMessage and price proposal methods reject CANCELED (and COMPLETED) contracts", async () => {
+      chatRepository.findChatById.mockResolvedValue({
+        _id: "chat_c",
+        memberId: "m1",
+        userId: "u1",
+        contractId: "c_can",
+      });
+      contractRepository.findById.mockResolvedValue({
+        _id: "c_can",
+        memberId: "m1",
+        chatId: "chat_c",
+        status: contractStatus.canceled,
+      });
+
+      await expect(
+        chatService.createMessage(
+          { dbId: "m1", role: "member" },
+          { chatId: "chat_c", content: "Hello" },
+          jest.fn()
+        )
+      ).rejects.toThrow(chatErrors.CHAT_CLOSED);
+      expect(chatRepository.createMessage).not.toHaveBeenCalled();
+
+      for (const closedStatus of [contractStatus.canceled, contractStatus.completed]) {
+        contractRepository.findById.mockResolvedValue({
+          _id: "c_closed",
+          memberId: "m1",
+          chatId: "chat_c",
+          status: closedStatus,
+        });
+        await expect(
+          chatService.proposePriceInChat("m1", "acct_1", "c_closed", 150, jest.fn())
+        ).rejects.toThrow(contractErrors.INVALID_TRANSITION);
+        await expect(
+          contractService.proposePrice("acct_1", "c_closed", 150)
+        ).rejects.toThrow(contractErrors.INVALID_TRANSITION);
+      }
+      expect(stripeService.createPaymentIntent).not.toHaveBeenCalled();
     });
   });
 });

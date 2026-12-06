@@ -1141,4 +1141,123 @@ describe("Supplemental Change Order Stripe webhooks", () => {
       expect.any(Object)
     );
   });
+
+  it("LATE_PAYMENT_REFUNDED dedups timeline push on webhook retry when already logged for same paymentIntentId", async () => {
+    const canceledWithLoggedRefund = {
+      _id: "c_late_dedup",
+      status: contractStatus.canceled,
+      memberId: "m1",
+      clientId: "u1",
+      timeline: [
+        {
+          event: contractEvent.latePaymentRefunded,
+          reason: "Auto-refunded late payment pi_late_dup (contract status CANCELED)",
+        },
+      ],
+    };
+    ContractModel.findById
+      .mockResolvedValueOnce(canceledWithLoggedRefund)
+      .mockReturnValueOnce({ select: jest.fn().mockResolvedValue({ shippingFee: 0, insuranceFee: 0 }) })
+      .mockResolvedValueOnce(canceledWithLoggedRefund);
+    memberRepository.findById.mockResolvedValue({ _id: "m1", isActive: true });
+    userRepository.findById.mockResolvedValue({ _id: "u1", isActive: true });
+    ContractModel.findOneAndUpdate.mockResolvedValueOnce(null);
+    stripe.refunds.create.mockResolvedValue({ id: "re_dup_safe" });
+
+    await handleContractPayment({
+      id: "cs_late_dup",
+      payment_intent: "pi_late_dup",
+      amount_total: 10000,
+      metadata: { contractId: "c_late_dedup", platformFeeCents: "1500" },
+    });
+
+    expect(stripe.refunds.create).toHaveBeenCalledTimes(1);
+    // Only the failed CAS status transition call runs — no duplicate timeline $push
+    expect(ContractModel.findOneAndUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("handleContractPayment concurrent same-PI retry crossing a ban skips refund and skips ensureLabels when already PAID", async () => {
+    ContractModel.findById
+      .mockResolvedValueOnce({
+        _id: "c_cross_ban",
+        status: contractStatus.priceProposed,
+        paymentStatus: "unpaid",
+        memberId: "m_just_banned",
+        clientId: "u1",
+        timeline: [],
+      })
+      .mockResolvedValueOnce({
+        _id: "c_cross_ban",
+        status: contractStatus.readyToShip,
+        paymentStatus: "paid",
+        stripePaymentIntentId: "pi_cross_1",
+      });
+    memberRepository.findById.mockResolvedValue({ _id: "m_just_banned", isActive: false, suspendedAt: new Date() });
+    userRepository.findById.mockResolvedValue({ _id: "u1", isActive: true });
+
+    await handleContractPayment({
+      id: "cs_cross_1",
+      payment_intent: "pi_cross_1",
+      amount_total: 10000,
+      metadata: { contractId: "c_cross_ban", platformFeeCents: "1500" },
+    });
+
+    expect(stripe.refunds.create).not.toHaveBeenCalled();
+    expect(shippingService.createInboundLabel).not.toHaveBeenCalled();
+  });
+
+  it("handleChangeOrderPayment concurrent same-PI retry crossing a ban skips refund when CO already PAID", async () => {
+    ContractModel.findById
+      .mockResolvedValueOnce({
+        _id: "c_co_cross",
+        status: contractStatus.workInProgress,
+        memberId: "m_just_banned",
+        clientId: "u1",
+        changeOrders: [{ _id: "co_cross_1", amount: 50, status: changeOrderStatus.pending }],
+        timeline: [],
+      })
+      .mockResolvedValueOnce({
+        _id: "c_co_cross",
+        changeOrders: [
+          {
+            _id: "co_cross_1",
+            status: changeOrderStatus.paid,
+            stripePaymentIntentId: "pi_co_cross_1",
+          },
+        ],
+      });
+    memberRepository.findById.mockResolvedValue({ _id: "m_just_banned", isActive: false, suspendedAt: new Date() });
+    userRepository.findById.mockResolvedValue({ _id: "u1", isActive: true });
+    ContractModel.findOneAndUpdate.mockResolvedValueOnce(null);
+
+    await handleChangeOrderPayment({
+      id: "cs_co_cross",
+      payment_intent: "pi_co_cross_1",
+      amount_total: 5000,
+      total_details: { amount_tax: 0 },
+      metadata: { contractId: "c_co_cross", changeOrderId: "co_cross_1", platformFeeCents: "750" },
+    });
+
+    expect(stripe.refunds.create).not.toHaveBeenCalled();
+  });
+
+  it("ensureLabels skips inbound label purchase when a party is banned", async () => {
+    ContractModel.findById
+      .mockResolvedValueOnce({
+        _id: "c_ens_ban",
+        status: contractStatus.readyToShip,
+        memberId: "m_banned",
+        clientId: "u_ok",
+      })
+      .mockReturnValueOnce({
+        select: jest.fn().mockResolvedValue({ status: contractStatus.readyToShip }),
+      });
+    memberRepository.findById.mockResolvedValue({ _id: "m_banned", isActive: false, suspendedAt: new Date() });
+    userRepository.findById.mockResolvedValue({ _id: "u_ok", isActive: true });
+
+    await ensureLabels("c_ens_ban");
+
+    expect(shippingService.createInboundLabel).not.toHaveBeenCalled();
+    expect(shippingRepository.saveLabels).not.toHaveBeenCalled();
+  });
 });

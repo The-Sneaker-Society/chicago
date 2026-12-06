@@ -86,7 +86,7 @@ export const generateOrderRef = async () => {
 // bans run, so a vanished account is logged instead of failing the ruling.
 // Everything else (DB errors) still propagates. `reason` is the admin memo and
 // stays internal; the account only ever sees PUBLIC_SUSPENSION_REASON.
-const applyBan = async (partyId, role, { adminActor, reason } = {}) => {
+const applyBan = async (partyId, role, { adminActor, reason, publish } = {}) => {
   try {
     return await banAccount({
       partyId,
@@ -94,6 +94,7 @@ const applyBan = async (partyId, role, { adminActor, reason } = {}) => {
       adminActor,
       internalReason: reason,
       publicReason: PUBLIC_SUSPENSION_REASON,
+      publish,
     });
   } catch (err) {
     if (err?.message === moderationErrors.ACCOUNT_NOT_FOUND) {
@@ -391,6 +392,51 @@ const cancelPendingChangeOrdersForContract = async (
       await updateChangeOrderMessageStatus(co, contract.chatId, "canceled", publish);
     }
   }
+};
+
+const teardownCanceledContractMessaging = async (
+  contract,
+  { reason = "Auto-canceled", actor = "system", publish = null } = {}
+) => {
+  const expiredSessionIds = new Set();
+  if (contract?.chatId && typeof chatRepository.findPendingProposals === "function") {
+    const pendingProposals =
+      (await chatRepository.findPendingProposals(contract.chatId)) || [];
+    for (const proposal of pendingProposals) {
+      proposal.metadata = proposal.metadata || {};
+      proposal.metadata.status = "canceled";
+      if (typeof chatRepository.saveMessage === "function") {
+        await chatRepository.saveMessage(proposal);
+      }
+      if (proposal.metadata?.checkoutSessionId) {
+        expiredSessionIds.add(proposal.metadata.checkoutSessionId);
+        try {
+          await expireCheckoutSession(proposal.metadata.checkoutSessionId);
+        } catch (e) {
+          // Session may already be expired or paid
+        }
+      }
+      if (publish) {
+        publish(`MESSAGE_UPDATED ${contract.chatId}`, {
+          messageUpdated: toMessagePayload(proposal),
+        });
+      }
+    }
+  }
+  for (const sessionId of contract?.activeCheckoutSessionIds || []) {
+    if (!sessionId || expiredSessionIds.has(sessionId)) continue;
+    expiredSessionIds.add(sessionId);
+    try {
+      await expireCheckoutSession(sessionId);
+    } catch (e) {
+      // Session may already be expired or paid
+    }
+  }
+  await cancelPendingChangeOrdersForContract(contract, {
+    reason,
+    actor,
+    publish,
+  });
 };
 
 const hasRefundablePayment = (contract) =>
@@ -764,6 +810,12 @@ export const contractService = {
     const contract = await contractRepository.findById(contractId);
     if (!contract) {
       throw new Error(contractErrors.CONTRACT_NOT_FOUND);
+    }
+    if (
+      contract.status === contractStatus.canceled ||
+      contract.status === contractStatus.completed
+    ) {
+      throw new Error(contractErrors.INVALID_TRANSITION);
     }
 
     const productName = buildShoeProductName(contract.shoeDetails);
@@ -1667,9 +1719,7 @@ export const contractService = {
           ? await memberRepository.findById(fresh.memberId)
           : null;
         if (member && (member.isActive === false || member.suspendedAt || member.deletedAt)) {
-          await contractRepository.updateById(fresh._id, {
-            payoutStatus: payoutStatus.frozen,
-          });
+          await contractRepository.freezePendingPayout(fresh._id);
           continue;
         }
         await this.releasePayout(fresh._id);
@@ -2471,57 +2521,7 @@ export const contractService = {
 
     let moneyMoved = false;
     try {
-      // Stage A: Pre-payment cancellation — expire active checkout sessions & cancel chat proposals
-      const expiredSessionIds = new Set();
-      if (contract.chatId) {
-        const pendingProposals = (await chatRepository.findPendingProposals(contract.chatId)) || [];
-        for (const proposal of pendingProposals) {
-          proposal.metadata = proposal.metadata || {};
-          proposal.metadata.status = "canceled";
-          await chatRepository.saveMessage(proposal);
-          if (proposal.metadata?.checkoutSessionId) {
-            expiredSessionIds.add(proposal.metadata.checkoutSessionId);
-            try {
-              await expireCheckoutSession(proposal.metadata.checkoutSessionId);
-            } catch (e) {
-              // Session may already be expired or paid
-            }
-          }
-          if (publish) {
-            publish(`MESSAGE_UPDATED ${contract.chatId}`, {
-              messageUpdated: {
-                id: proposal._id,
-                chatId: proposal.chatId,
-                senderId: proposal.senderId,
-                content: proposal.content,
-                senderType: proposal.senderType,
-                type: proposal.type,
-                metadata: proposal.metadata,
-                createdAt: proposal.createdAt,
-              },
-            });
-          }
-        }
-      }
-      for (const sessionId of contract.activeCheckoutSessionIds || []) {
-        if (!sessionId || expiredSessionIds.has(sessionId)) continue;
-        expiredSessionIds.add(sessionId);
-        try {
-          await expireCheckoutSession(sessionId);
-        } catch (e) {
-          // Session may already be expired or paid
-        }
-      }
-
       const actor = ctx?.role || "client";
-
-      // Auto-cancel any pending supplemental change orders on contract cancellation
-      await cancelPendingChangeOrdersForContract(contract, {
-        reason: "Auto-canceled due to contract cancellation",
-        actor,
-        publish,
-      });
-
       let refundCents = 0;
 
       // Stage B: Post-payment cancellation — gate auto-refund strictly to READY_TO_SHIP.
@@ -2588,8 +2588,6 @@ export const contractService = {
         extraUpdates.platformFee = 0;
         if (refundCents > 0) {
           extraUpdates.refundedAmount = Math.round(refundCents) / 100;
-          extraUpdates.baseRefundedCents =
-            (Number(contract.baseRefundedCents) || 0) + refundCents;
         }
       }
 
@@ -2602,12 +2600,14 @@ export const contractService = {
           refundCents,
         },
         extraUpdates,
-        ...(isReadyToShip
-          ? {
-              expectedStatus: contractStatus.readyToShip,
-              conflictError: contractErrors.CANCEL_NOT_ALLOWED,
-            }
-          : {}),
+        expectedStatus: contract.status,
+        conflictError: contractErrors.CANCEL_NOT_ALLOWED,
+      });
+
+      await teardownCanceledContractMessaging(contract, {
+        reason: "Auto-canceled due to contract cancellation",
+        actor,
+        publish,
       });
 
       return true;
@@ -2828,43 +2828,7 @@ export const contractService = {
         conflictError: contractErrors.CANCEL_NOT_ALLOWED,
       });
 
-      // Expire active checkout sessions & cancel pending chat proposals
-      const expiredSessionIds = new Set();
-      if (contract.chatId && typeof chatRepository.findPendingProposals === "function") {
-        const pendingProposals =
-          (await chatRepository.findPendingProposals(contract.chatId)) || [];
-        for (const proposal of pendingProposals) {
-          proposal.metadata = proposal.metadata || {};
-          proposal.metadata.status = "canceled";
-          if (typeof chatRepository.saveMessage === "function") {
-            await chatRepository.saveMessage(proposal);
-          }
-          if (proposal.metadata?.checkoutSessionId) {
-            expiredSessionIds.add(proposal.metadata.checkoutSessionId);
-            try {
-              await expireCheckoutSession(proposal.metadata.checkoutSessionId);
-            } catch (e) {
-              // Session may already be expired or paid
-            }
-          }
-          if (publish) {
-            publish(`MESSAGE_UPDATED ${contract.chatId}`, {
-              messageUpdated: toMessagePayload(proposal),
-            });
-          }
-        }
-      }
-      for (const sessionId of contract.activeCheckoutSessionIds || []) {
-        if (!sessionId || expiredSessionIds.has(sessionId)) continue;
-        expiredSessionIds.add(sessionId);
-        try {
-          await expireCheckoutSession(sessionId);
-        } catch (e) {
-          // Session may already be expired or paid
-        }
-      }
-
-      await cancelPendingChangeOrdersForContract(contract, {
+      await teardownCanceledContractMessaging(contract, {
         reason: cancelReason,
         actor,
         publish,
@@ -3060,7 +3024,7 @@ export const contractService = {
     };
   },
 
-  async resolveDisputeForUser(contractId, { banMember, banUser, reason, adminActor } = {}) {
+  async resolveDisputeForUser(contractId, { banMember, banUser, reason, adminActor, publish } = {}) {
     const contract = await contractRepository.findById(contractId);
     if (!contract) {
       throw new Error(contractErrors.CONTRACT_NOT_FOUND);
@@ -3153,17 +3117,17 @@ export const contractService = {
     }
 
     if (banMember && contract.memberId) {
-      await applyBan(contract.memberId, "member", { adminActor, reason });
+      await applyBan(contract.memberId, "member", { adminActor, reason, publish });
     }
 
     if (banUser && contract.clientId) {
-      await applyBan(contract.clientId, "client", { adminActor, reason });
+      await applyBan(contract.clientId, "client", { adminActor, reason, publish });
     }
 
     return true;
   },
 
-  async resolveDisputeForMember(contractId, { banUser, banMember, reason, adminActor } = {}) {
+  async resolveDisputeForMember(contractId, { banUser, banMember, reason, adminActor, publish } = {}) {
     const contract = await contractRepository.findById(contractId);
     if (!contract) {
       throw new Error(contractErrors.CONTRACT_NOT_FOUND);
@@ -3267,11 +3231,11 @@ export const contractService = {
     }
 
     if (banUser && contract.clientId) {
-      await applyBan(contract.clientId, "client", { adminActor, reason });
+      await applyBan(contract.clientId, "client", { adminActor, reason, publish });
     }
 
     if (banMember && contract.memberId) {
-      await applyBan(contract.memberId, "member", { adminActor, reason });
+      await applyBan(contract.memberId, "member", { adminActor, reason, publish });
     }
 
     return true;
@@ -3279,7 +3243,7 @@ export const contractService = {
 
   async resolveDisputeInconclusive(
     contractId,
-    { refundCents = 0, payoutCents = 0, banBoth, banUser, banMember, reason, adminActor } = {}
+    { refundCents = 0, payoutCents = 0, banBoth, banUser, banMember, reason, adminActor, publish } = {}
   ) {
     const contract = await contractRepository.findById(contractId);
     if (!contract) {
@@ -3441,12 +3405,12 @@ export const contractService = {
 
     if (banBoth || banMember) {
       if (contract.memberId) {
-        await applyBan(contract.memberId, "member", { adminActor, reason });
+        await applyBan(contract.memberId, "member", { adminActor, reason, publish });
       }
     }
     if (banBoth || banUser) {
       if (contract.clientId) {
-        await applyBan(contract.clientId, "client", { adminActor, reason });
+        await applyBan(contract.clientId, "client", { adminActor, reason, publish });
       }
     }
 
@@ -3459,7 +3423,7 @@ export const contractService = {
    * Older disputes predate the snapshot — pass resumeStatus explicitly.
    * No money moves.
    */
-  async dismissDispute(contractId, { resumeStatus, banUser, banMember, reason, adminActor } = {}) {
+  async dismissDispute(contractId, { resumeStatus, banUser, banMember, reason, adminActor, publish } = {}) {
     const contract = await contractRepository.findById(contractId);
     if (!contract) {
       throw new Error(contractErrors.CONTRACT_NOT_FOUND);
@@ -3502,10 +3466,10 @@ export const contractService = {
     }
 
     if (banMember && contract.memberId) {
-      await applyBan(contract.memberId, "member", { adminActor, reason });
+      await applyBan(contract.memberId, "member", { adminActor, reason, publish });
     }
     if (banUser && contract.clientId) {
-      await applyBan(contract.clientId, "client", { adminActor, reason });
+      await applyBan(contract.clientId, "client", { adminActor, reason, publish });
     }
 
     return true;
@@ -3517,7 +3481,7 @@ export const contractService = {
    */
   async approveReturnForRefund(
     contractId,
-    { refundCents = 0, payoutCents = 0, banUser = false, banMember = false, reason, adminActor } = {}
+    { refundCents = 0, payoutCents = 0, banUser = false, banMember = false, reason, adminActor, publish } = {}
   ) {
     const contract = await contractRepository.findById(contractId);
     if (!contract) {
@@ -3599,7 +3563,7 @@ export const contractService = {
       const banFieldUpdates = {};
       if (banMember && contract.memberId) {
         try {
-          const banRes = await applyBan(contract.memberId, "member", { adminActor, reason });
+          const banRes = await applyBan(contract.memberId, "member", { adminActor, reason, publish });
           if (banRes) {
             banFieldUpdates["pendingResolution.memberBanAppliedAt"] = new Date();
           }
@@ -3612,7 +3576,7 @@ export const contractService = {
       }
       if (banUser && contract.clientId) {
         try {
-          const banRes = await applyBan(contract.clientId, "client", { adminActor, reason });
+          const banRes = await applyBan(contract.clientId, "client", { adminActor, reason, publish });
           if (banRes) {
             banFieldUpdates["pendingResolution.userBanAppliedAt"] = new Date();
           }
@@ -3659,7 +3623,7 @@ export const contractService = {
    * optional Connect payout (netted against member debt), settles the contract,
    * clears pendingResolution, and applies any pending account bans.
    */
-  async completeReturnForRefund(contractId, { adminActor } = {}) {
+  async completeReturnForRefund(contractId, { adminActor, publish } = {}) {
     const contract = await contractRepository.findById(contractId);
     if (!contract) {
       throw new Error(contractErrors.CONTRACT_NOT_FOUND);
@@ -3827,10 +3791,10 @@ export const contractService = {
     }
 
     if (banMember && contract.memberId && !pr.memberBanAppliedAt) {
-      await applyBan(contract.memberId, "member", { adminActor, reason });
+      await applyBan(contract.memberId, "member", { adminActor, reason, publish });
     }
     if (banUser && contract.clientId && !pr.userBanAppliedAt) {
-      await applyBan(contract.clientId, "client", { adminActor, reason });
+      await applyBan(contract.clientId, "client", { adminActor, reason, publish });
     }
 
     return true;

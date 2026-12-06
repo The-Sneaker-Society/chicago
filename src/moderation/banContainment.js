@@ -115,6 +115,7 @@ export const sweepContractsOnBan = async ({
   for (const c of contracts) {
     if (!c || !c._id) continue;
 
+    try {
     // 1. Auto-cancel unpaid contracts atomically.
     if (UNPAID_STATUSES.has(c.status)) {
       const now = new Date();
@@ -262,6 +263,12 @@ export const sweepContractsOnBan = async ({
       if (frozen) {
         result.frozenPayouts.push(String(c._id));
       }
+    }
+    } catch (contractErr) {
+      console.error(
+        `[MODERATION] failed containment sweep for contract ${c._id}:`,
+        contractErr?.message || contractErr
+      );
     }
   }
 

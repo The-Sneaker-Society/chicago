@@ -63,7 +63,10 @@ const transition = async (contract, toStatus, event) => {
     }
     return;
   }
-  await contractRepository.updateIfStatus(contract._id, contract.status, {
+  if (contract.disputeResolutionInProgress) {
+    return;
+  }
+  await contractRepository.updateIfStatusUnlocked(contract._id, contract.status, {
     status: toStatus,
     $push: { timeline: { event, date: new Date() } },
   });

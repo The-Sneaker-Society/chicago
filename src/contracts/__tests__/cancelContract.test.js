@@ -129,7 +129,7 @@ describe("Contract Transitions & Cancellation Flow (Feature #10)", () => {
 
       contractRepository.findByIdForParty.mockResolvedValue(mockContract);
       contractRepository.findById.mockResolvedValue(mockContract);
-      contractRepository.updateById.mockResolvedValue({ ...mockContract, status: contractStatus.canceled });
+      contractRepository.updateIfStatus.mockResolvedValue({ ...mockContract, status: contractStatus.canceled });
 
       const pendingProposal = {
         _id: "msg1",
@@ -158,15 +158,15 @@ describe("Contract Transitions & Cancellation Flow (Feature #10)", () => {
           messageUpdated: expect.objectContaining({ id: "msg1" }),
         })
       );
-      expect(contractRepository.updateById).toHaveBeenCalledWith(
+      expect(contractRepository.updateIfStatus).toHaveBeenCalledWith(
         "c100",
+        contractStatus.pendingReview,
         expect.objectContaining({
           status: contractStatus.canceled,
           $push: {
             timeline: expect.objectContaining({ event: contractEvent.contractCanceled }),
           },
-        }),
-        expect.any(Object)
+        })
       );
       // No refund called for pre-payment stage
       expect(stripeService.refundContractPayment).not.toHaveBeenCalled();
@@ -184,7 +184,7 @@ describe("Contract Transitions & Cancellation Flow (Feature #10)", () => {
 
       contractRepository.findByIdForParty.mockResolvedValue(mockContract);
       contractRepository.findById.mockResolvedValue(mockContract);
-      contractRepository.updateById.mockResolvedValue({ ...mockContract, status: contractStatus.canceled });
+      contractRepository.updateIfStatus.mockResolvedValue({ ...mockContract, status: contractStatus.canceled });
       chatRepository.findPendingProposals.mockResolvedValue([
         { _id: "msg1", chatId: "chat1", metadata: { status: "pending", checkoutSessionId: "cs_123" } },
       ]);
@@ -196,6 +196,35 @@ describe("Contract Transitions & Cancellation Flow (Feature #10)", () => {
       expect(stripeService.expireCheckoutSession).toHaveBeenCalledTimes(2);
       expect(stripeService.expireCheckoutSession).toHaveBeenCalledWith("cs_123");
       expect(stripeService.expireCheckoutSession).toHaveBeenCalledWith("cs_itemized_456");
+    });
+
+    test("aborts Stage A cleanup if atomic status CAS fails (concurrent payment moved to READY_TO_SHIP)", async () => {
+      const mockContract = {
+        _id: "c102",
+        clientId: "u1",
+        memberId: "m1",
+        chatId: "chat1",
+        status: contractStatus.priceProposed,
+        activeCheckoutSessionIds: ["cs_race_1"],
+      };
+
+      contractRepository.findByIdForParty.mockResolvedValue(mockContract);
+      contractRepository.findById.mockResolvedValue({
+        ...mockContract,
+        status: contractStatus.readyToShip,
+        paymentStatus: "paid",
+      });
+      contractRepository.updateIfStatus.mockResolvedValue(null);
+
+      await expect(
+        contractService.cancelContract("c102", "Changed mind", {
+          role: "client",
+          dbUser: { _id: "u1" },
+        })
+      ).rejects.toThrow(contractErrors.CANCEL_NOT_ALLOWED);
+
+      expect(chatRepository.findPendingProposals).not.toHaveBeenCalled();
+      expect(stripeService.expireCheckoutSession).not.toHaveBeenCalled();
     });
   });
 
@@ -247,7 +276,7 @@ describe("Contract Transitions & Cancellation Flow (Feature #10)", () => {
       });
       expect(contractRepository.recordBaseRefund).toHaveBeenCalledWith("c200", 20511);
 
-      // Atomic CAS update combining payoutStatus, status, baseRefundedCents, claim release, and timeline
+      // Atomic CAS update combining payoutStatus, status, claim release, and timeline (baseRefundedCents set via recordBaseRefund)
       expect(contractRepository.updateIfStatus).toHaveBeenCalledWith(
         "c200",
         contractStatus.readyToShip,
@@ -255,7 +284,6 @@ describe("Contract Transitions & Cancellation Flow (Feature #10)", () => {
           status: contractStatus.canceled,
           payoutStatus: payoutStatus.canceled,
           disputeResolutionInProgress: false,
-          baseRefundedCents: 20511,
           $push: {
             timeline: expect.objectContaining({
               event: contractEvent.contractCanceled,
@@ -397,7 +425,7 @@ describe("Contract Transitions & Cancellation Flow (Feature #10)", () => {
       };
 
       contractRepository.findById.mockResolvedValue(mockContract);
-      contractRepository.updateById.mockResolvedValue({ ...mockContract, status: contractStatus.canceled });
+      contractRepository.updateIfStatus.mockResolvedValue({ ...mockContract, status: contractStatus.canceled });
       chatRepository.findPendingProposals.mockResolvedValue([]);
 
       const ctx = { role: "admin" };
@@ -407,8 +435,9 @@ describe("Contract Transitions & Cancellation Flow (Feature #10)", () => {
       // Blocker verification: auto-refund must NOT fire for post-shipment stages (manual review required)
       expect(stripeService.refundContractPayment).not.toHaveBeenCalled();
       // Payout is canceled atomically
-      expect(contractRepository.updateById).toHaveBeenCalledWith(
+      expect(contractRepository.updateIfStatus).toHaveBeenCalledWith(
         "c302",
+        contractStatus.workInProgress,
         expect.objectContaining({
           status: contractStatus.canceled,
           payoutStatus: payoutStatus.canceled,
@@ -420,8 +449,7 @@ describe("Contract Transitions & Cancellation Flow (Feature #10)", () => {
               refundCents: 0,
             }),
           },
-        }),
-        expect.any(Object)
+        })
       );
     });
 
@@ -434,17 +462,17 @@ describe("Contract Transitions & Cancellation Flow (Feature #10)", () => {
       };
 
       contractRepository.findById.mockResolvedValue(mockContract);
-      contractRepository.updateById.mockResolvedValue({ ...mockContract, status: contractStatus.canceled });
+      contractRepository.updateIfStatus.mockResolvedValue({ ...mockContract, status: contractStatus.canceled });
       chatRepository.findPendingProposals.mockResolvedValue([]);
 
       const ctx = { role: "admin" };
       const result = await contractService.cancelContract("c301", "Admin intervention", ctx);
 
       expect(result).toBe(true);
-      expect(contractRepository.updateById).toHaveBeenCalledWith(
+      expect(contractRepository.updateIfStatus).toHaveBeenCalledWith(
         "c301",
-        expect.objectContaining({ status: contractStatus.canceled }),
-        expect.any(Object)
+        contractStatus.inboundShipped,
+        expect.objectContaining({ status: contractStatus.canceled })
       );
     });
   });

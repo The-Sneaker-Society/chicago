@@ -493,10 +493,19 @@ export async function handleContractPayment(session) {
     contract.clientId ? userRepository.findById(contract.clientId) : null,
   ]);
   if (isAccountBanned(member) || isAccountBanned(client)) {
+    // Re-read to avoid refunding a concurrent delivery of the same payment_intent
+    // that already settled before the suspension landed.
+    const fresh = await ContractModel.findById(contractId);
+    if (
+      fresh?.paymentStatus === "paid" &&
+      (!paymentIntentId || fresh?.stripePaymentIntentId === paymentIntentId)
+    ) {
+      return;
+    }
     console.warn(
       `[STRIPE HOOK] Contract ${contractId} payment ${paymentIntentId} rejected — party suspended; auto-refunding.`
     );
-    await refundLateContractPayment(contract.timeline, "party suspended");
+    await refundLateContractPayment(fresh?.timeline || contract.timeline, "party suspended");
     return;
   }
 
@@ -686,14 +695,11 @@ export async function handleChangeOrderPayment(session) {
 
   if (!updated) {
     // Re-read to distinguish a concurrent PAID/REFUNDED webhook from a genuine late payment
-    const freshContract = partyBanned
-      ? contract
-      : await ContractModel.findById(contractId);
+    const freshContract = await ContractModel.findById(contractId);
     const freshCo = (freshContract?.changeOrders || []).find(
       (c) => String(c._id || c.id) === String(changeOrderId)
     );
     if (
-      !partyBanned &&
       (freshCo?.status === changeOrderStatus.paid ||
         freshCo?.status === changeOrderStatus.refunded) &&
       (!paymentIntentId || freshCo?.stripePaymentIntentId === paymentIntentId)
@@ -799,6 +805,14 @@ export async function ensureLabels(contractId) {
     }
     const freshContract = await ContractModel.findById(contractId).select("status");
     if (freshContract?.status === contractStatus.canceled) {
+      return;
+    }
+    const [member, client] = await Promise.all([
+      fullContract.memberId ? memberRepository.findById(fullContract.memberId) : null,
+      fullContract.clientId ? userRepository.findById(fullContract.clientId) : null,
+    ]);
+    if (isAccountBanned(member) || isAccountBanned(client)) {
+      console.log(`[SHIPPING_SKIP] contract ${contractId}: party suspended`);
       return;
     }
     const alreadyHasInbound =
