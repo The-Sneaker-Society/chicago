@@ -32,7 +32,7 @@ const Mutation = {
   }),
   deleteProductById: requireMember(async (parent, args, ctx, info) => {
     try {
-      return await productService.deleteProductById(args.id);
+      return await productService.deleteProductById(args.id, ctx.dbUser._id);
     } catch (e) {
       if (e.message === "PRODUCT_NOT_FOUND") {
         throw new UserInputError("product not found");
@@ -46,11 +46,15 @@ const Mutation = {
 
       return await productService.createPaymentLink(
         productId,
-        ctx.dbUser?.stripeConnectAccountId
+        ctx.dbUser?.stripeConnectAccountId,
+        ctx.dbUser._id
       );
     } catch (e) {
       if (e.message === "PRODUCT_NOT_FOUND") {
         throw new UserInputError("product not found");
+      }
+      if (e.message === "MEMBER_STRIPE_NOT_CONNECTED") {
+        throw new UserInputError("Member is not connected to Stripe");
       }
       throw new Error(e);
     }

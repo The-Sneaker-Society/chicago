@@ -83,7 +83,7 @@ describe("Contract.timeline field resolver", () => {
       actor: null,
       refundCents: null,
     });
-    expect(byEvent(contractEvent.disputeOpened).reason).toBe("Dispute opened for review");
+    expect(byEvent(contractEvent.disputeOpened).reason).toBeNull();
     // Admin-authored cancel: reason dropped (no public note exists for it).
     expect(byEvent("CONTRACT_CANCELED", 0)).toEqual(
       expect.objectContaining({ reason: null, actor: null, refundCents: null })

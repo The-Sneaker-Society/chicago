@@ -27,7 +27,7 @@ describe("cancelMemberSubscriptionImmediately", () => {
   });
   afterEach(() => errorSpy.mockRestore());
 
-  test("lists ALL statuses and cancels every live subscription immediately", async () => {
+  test("lists ALL statuses and cancels every live (including incomplete) subscription immediately", async () => {
     stripe.subscriptions.list.mockResolvedValue({
       data: [
         { id: "sub_active", status: "active" },
@@ -35,8 +35,9 @@ describe("cancelMemberSubscriptionImmediately", () => {
         { id: "sub_due", status: "past_due" },
         { id: "sub_unpaid", status: "unpaid" },
         { id: "sub_paused", status: "paused" },
+        { id: "sub_incomplete", status: "incomplete" },
         { id: "sub_canceled", status: "canceled" },
-        { id: "sub_incomplete", status: "incomplete_expired" },
+        { id: "sub_incomplete_exp", status: "incomplete_expired" },
       ],
     });
 
@@ -51,8 +52,9 @@ describe("cancelMemberSubscriptionImmediately", () => {
       "sub_due",
       "sub_unpaid",
       "sub_paused",
+      "sub_incomplete",
     ]);
-    expect(res.canceledSubscriptionIds).toHaveLength(5);
+    expect(res.canceledSubscriptionIds).toHaveLength(6);
     expect(syncStripeDataToKV).toHaveBeenCalledWith("cus_1");
     expect(MemberModel.updateOne).toHaveBeenCalledWith(
       { stripeCustomerId: "cus_1" },
@@ -60,11 +62,54 @@ describe("cancelMemberSubscriptionImmediately", () => {
     );
   });
 
-  test("is idempotent: with only canceled subscriptions nothing is canceled but Mongo status is still synced", async () => {
+  test("is idempotent: with only canceled subscriptions nothing is canceled and never-subscribed inactive members don't drift", async () => {
     stripe.subscriptions.list.mockResolvedValue({ data: [{ id: "sub_x", status: "canceled" }] });
     await cancelMemberSubscriptionImmediately("cus_1");
     expect(stripe.subscriptions.cancel).not.toHaveBeenCalled();
-    expect(MemberModel.updateOne).toHaveBeenCalledTimes(1);
+    expect(MemberModel.updateOne).toHaveBeenCalledWith(
+      { stripeCustomerId: "cus_1", subscriptionStatus: { $ne: "inactive" } },
+      { $set: { subscriptionStatus: "canceled" } }
+    );
+  });
+
+  test("continues canceling remaining subscriptions when one is already canceled in Stripe", async () => {
+    stripe.subscriptions.list.mockResolvedValue({
+      data: [
+        { id: "sub_race", status: "active" },
+        { id: "sub_second", status: "trialing" },
+      ],
+    });
+    const alreadyCanceled = Object.assign(new Error("No such subscription"), {
+      code: "resource_missing",
+    });
+    stripe.subscriptions.cancel
+      .mockRejectedValueOnce(alreadyCanceled)
+      .mockResolvedValueOnce({});
+
+    const res = await cancelMemberSubscriptionImmediately("cus_1");
+    expect(res.canceledSubscriptionIds).toEqual(["sub_second"]);
+    expect(stripe.subscriptions.cancel).toHaveBeenCalledTimes(2);
+    expect(syncStripeDataToKV).toHaveBeenCalledWith("cus_1");
+  });
+
+  test("continues attempting remaining subscriptions before propagating non-benign Stripe errors", async () => {
+    stripe.subscriptions.list.mockResolvedValue({
+      data: [
+        { id: "sub_err", status: "active" },
+        { id: "sub_ok", status: "active" },
+      ],
+    });
+    stripe.subscriptions.cancel
+      .mockRejectedValueOnce(new Error("stripe down"))
+      .mockResolvedValueOnce({});
+
+    await expect(cancelMemberSubscriptionImmediately("cus_1")).rejects.toThrow("stripe down");
+    expect(stripe.subscriptions.cancel).toHaveBeenCalledTimes(2);
+    expect(syncStripeDataToKV).toHaveBeenCalledWith("cus_1");
+    expect(MemberModel.updateOne).toHaveBeenCalledWith(
+      { stripeCustomerId: "cus_1" },
+      { $set: { subscriptionStatus: "canceled" } }
+    );
   });
 
   test("KV sync failure is fail-safe and does not skip the Mongo update", async () => {

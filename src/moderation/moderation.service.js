@@ -38,23 +38,6 @@ const resolveParty = (role) => {
   throw new Error(moderationErrors.INVALID_PARTY_ROLE);
 };
 
-const hasBanEntry = (doc) =>
-  (doc?.moderationHistory || []).some((h) => h?.action === moderationAction.ban);
-
-/**
- * Centralized, idempotent account suspension.
- *
- * - Sets isActive:false + suspendedAt (first ban timestamp is preserved).
- * - NEVER writes deletedAt: that field is reserved for self-deletion so an
- *   unban can never collide with (or resurrect) a self-deleted account.
- * - Members: immediately cancels the Stripe subscription (fail-safe).
- * - First suspension only: appends a BAN moderationHistory entry and sends the
- *   neutral suspension email (fail-safe). Repeat calls (e.g. approveReturnFor-
- *   Refund followed by completeReturnForRefund) change nothing but still retry
- *   the subscription cancel.
- *
- * Side-effect failures are logged and never roll the ban back.
- */
 export const banAccount = async ({
   partyId,
   partyRole: role,
@@ -69,6 +52,7 @@ export const banAccount = async ({
   if (!doc) throw new Error(moderationErrors.ACCOUNT_NOT_FOUND);
 
   const alreadySuspended = doc.isActive === false && Boolean(doc.suspendedAt);
+  const wasAlreadyInactive = doc.isActive === false;
 
   if (!alreadySuspended) {
     const now = new Date();
@@ -102,7 +86,9 @@ export const banAccount = async ({
     }
   }
 
-  if (!alreadySuspended && doc.email) {
+  // Suppress suspension email on already-suspended accounts and legacy-ban upgrades
+  // (where isActive === false was already set previously).
+  if (!alreadySuspended && !wasAlreadyInactive && doc.email) {
     try {
       await sendEmail(
         SUSPENSION_EMAIL_SUBJECT,
@@ -124,8 +110,8 @@ export const banAccount = async ({
 /**
  * Lifts a suspension. Idempotent: an account that isn't suspended is left
  * untouched (no history spam). Preserves contractsDisabled, and only clears the
- * legacy deletedAt marker when it was written by an old-style ban (BAN history
- * entry or banReason present) — a plain self-deleted account stays deleted.
+ * legacy deletedAt marker when it was written by an old-style ban (no
+ * suspendedAt, banReason present) — plain self-deleted accounts stay untouched.
  */
 export const unbanAccount = async ({
   partyId,
@@ -139,7 +125,15 @@ export const unbanAccount = async ({
   const doc = await party.find(partyId);
   if (!doc) throw new Error(moderationErrors.ACCOUNT_NOT_FOUND);
 
-  const legacyBanMarker = Boolean(doc.deletedAt) && (hasBanEntry(doc) || Boolean(doc.banReason));
+  const legacyBanMarker =
+    Boolean(doc.deletedAt) && !doc.suspendedAt && Boolean(doc.banReason);
+  const isPlainSelfDeleted =
+    Boolean(doc.deletedAt) && !legacyBanMarker && !doc.suspendedAt;
+
+  if (isPlainSelfDeleted) {
+    return { alreadyActive: true };
+  }
+
   const isSuspended =
     doc.isActive === false || Boolean(doc.suspendedAt) || legacyBanMarker;
   if (!isSuspended) {

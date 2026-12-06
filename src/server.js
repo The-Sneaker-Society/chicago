@@ -7,7 +7,7 @@ import typeDefs from "./models/schema/index";
 import resolvers from "./resolvers";
 import connectDb from "./config/db";
 import { clearkAuthorizeUser, getRequestAuth } from "./utils/auth/auth";
-import { authorizeWsConnection } from "./utils/auth/wsAuth";
+import { authorizeWsConnection, refreshWsAuthContext } from "./utils/auth/wsAuth";
 import { makeExecutableSchema } from "@graphql-tools/schema";
 import { WebSocketServer } from "ws";
 import { useServer } from "graphql-ws/lib/use/ws";
@@ -139,11 +139,15 @@ async function startApolloServer() {
           return false;
         }
       },
-      // Same context shape as HTTP requests so resolver guards work unchanged.
-      context: (ctx) => ({
-        ...(ctx.extra?.authContext || {}),
-        redis,
-      }),
+      // Re-resolve live DB/ban state per subscription operation so accounts
+      // banned mid-session can't open new chat subscriptions on an old socket.
+      context: async (ctx) => {
+        const liveAuth = await refreshWsAuthContext(ctx.extra?.authContext);
+        return {
+          ...liveAuth,
+          redis,
+        };
+      },
     },
     wsServer
   );

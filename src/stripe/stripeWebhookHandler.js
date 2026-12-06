@@ -354,13 +354,18 @@ async function handleStripeEvent(event) {
     }
 
     // Ban guard: a suspended member must never (re)gain a live subscription,
-    // e.g. by checking out from a stale tab after the ban. Cancel it on arrival
-    // instead of activating. Errors propagate so Stripe retries the webhook.
-    if (event.type === "customer.subscription.created") {
+    // e.g. by checking out from a stale tab or an incomplete sub settling later.
+    // Cancel on arrival instead of activating. Errors propagate for Stripe retry.
+    const subStatus = event.data?.object?.status;
+    const isCancelableSubEvent =
+      event.type === "customer.subscription.created" ||
+      (event.type === "customer.subscription.updated" &&
+        !["canceled", "incomplete_expired"].includes(subStatus));
+    if (isCancelableSubEvent) {
       const member = await memberRepository.findByStripeCustomerId(customerId);
       if (member && (member.isActive === false || member.suspendedAt || member.deletedAt)) {
         console.warn(
-          `[STRIPE HOOK] Banned member ${member._id} created subscription — canceling immediately`
+          `[STRIPE HOOK] Banned member ${member._id} subscription event (${event.type}) — canceling immediately`
         );
         await cancelMemberSubscriptionImmediately(customerId);
         return;

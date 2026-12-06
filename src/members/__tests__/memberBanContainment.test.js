@@ -5,6 +5,7 @@ jest.mock("../member.repository.js", () => ({
   memberRepository: {
     findByClerkId: jest.fn(),
     findById: jest.fn(),
+    findMembersByIds: jest.fn(),
     addFollowerIds: jest.fn(),
     aggregate: jest.fn(),
   },
@@ -32,6 +33,27 @@ describe("memberService ban containment", () => {
         expect.objectContaining({ isActive: true, deletedAt: null, suspendedAt: null })
       );
       expect(pipeline[0].$match._id).toEqual({ $nin: ["me", "f1"] });
+      const projectStage = pipeline.find((s) => s.$project);
+      expect(projectStage.$project).toEqual(expect.objectContaining({ contractsDisabled: 1 }));
+    });
+  });
+
+  describe("getFollowing / getFollowers projections", () => {
+    test("selects contractsDisabled, deletedAt, and suspendedAt for PublicMember derivation", async () => {
+      memberRepository.findMembersByIds.mockResolvedValue([]);
+      await memberService.getFollowing({ following: ["m2"] });
+      await memberService.getFollowers({ followers: ["m3"] });
+
+      expect(memberRepository.findMembersByIds).toHaveBeenNthCalledWith(
+        1,
+        ["m2"],
+        expect.stringMatching(/contractsDisabled.*deletedAt.*suspendedAt/)
+      );
+      expect(memberRepository.findMembersByIds).toHaveBeenNthCalledWith(
+        2,
+        ["m3"],
+        expect.stringMatching(/contractsDisabled.*deletedAt.*suspendedAt/)
+      );
     });
   });
 

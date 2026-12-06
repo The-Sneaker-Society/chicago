@@ -127,6 +127,10 @@ const Mutation = {
       throw new ForbiddenError("clerkId must match the authenticated user.");
     }
 
+    if (ctx.role !== "member") {
+      throw new ForbiddenError("Only members can create a member profile.");
+    }
+
     try {
       return await memberService.createMember(args.data);
     } catch (error) {

@@ -119,13 +119,14 @@ describe("moderation.service", () => {
       expect(stripeService.cancelMemberSubscriptionImmediately).toHaveBeenCalledWith("cus_1");
     });
 
-    test("legacy-banned accounts (isActive:false, no suspendedAt) are upgraded", async () => {
+    test("legacy-banned accounts (isActive:false, no suspendedAt) are upgraded without re-emailing", async () => {
       memberRepository.findById.mockResolvedValue(
         activeMember({ isActive: false, deletedAt: new Date(), banReason: "old" })
       );
       const res = await banAccount({ partyId: "m1", partyRole: "member" });
       expect(res.alreadySuspended).toBe(false);
       expect(memberRepository.updateById.mock.calls[0][1].suspendedAt).toEqual(expect.any(Date));
+      expect(sendEmail).not.toHaveBeenCalled();
     });
 
     test("preserves the original suspendedAt when re-banning", async () => {
@@ -234,12 +235,32 @@ describe("moderation.service", () => {
       );
     });
 
-    test("never un-deletes a self-deleted account (no ban marker)", async () => {
+    test("treats plain self-deleted accounts (no ban marker) as non-unbannable no-ops", async () => {
       memberRepository.findById.mockResolvedValue(
         activeMember({ isActive: false, deletedAt: new Date(), banReason: null, moderationHistory: [] })
       );
-      await unbanAccount({ partyId: "m1", partyRole: "member" });
-      expect(memberRepository.updateById.mock.calls[0][1]).not.toHaveProperty("deletedAt");
+      const res = await unbanAccount({ partyId: "m1", partyRole: "member" });
+      expect(res).toEqual({ alreadyActive: true });
+      expect(memberRepository.updateById).not.toHaveBeenCalled();
+    });
+
+    test("ban -> unban -> self-delete (deletedAt) -> unban does NOT resurrect", async () => {
+      memberRepository.findById.mockResolvedValue(
+        activeMember({
+          isActive: true,
+          suspendedAt: null,
+          banReason: null,
+          deletedAt: new Date("2026-06-01T00:00:00Z"),
+          moderationHistory: [
+            { action: "BAN", at: new Date("2026-01-01T00:00:00Z") },
+            { action: "UNBAN", at: new Date("2026-02-01T00:00:00Z") },
+          ],
+        })
+      );
+
+      const res = await unbanAccount({ partyId: "m1", partyRole: "member", adminActor: "admin:1" });
+      expect(res).toEqual({ alreadyActive: true });
+      expect(memberRepository.updateById).not.toHaveBeenCalled();
     });
 
     test("is idempotent: unbanning an active (or merely self-deleted) account is a no-op", async () => {

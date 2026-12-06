@@ -46,3 +46,16 @@ export const authorizeWsConnection = async (connectionParams) => {
 
   return authContext;
 };
+
+/**
+ * Refreshes auth context from the DB so long-lived WebSocket connections
+ * enforce bans applied mid-session before starting new subscription ops.
+ */
+export const refreshWsAuthContext = async (authContext) => {
+  if (!authContext?.userId) {
+    return {};
+  }
+  return await clearkAuthorizeUser({
+    req: { auth: { userId: authContext.userId } },
+  });
+};

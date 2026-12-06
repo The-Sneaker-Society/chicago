@@ -215,7 +215,11 @@ export const sanitizeTimelineForDisplay = (timeline = []) => {
     result.push({
       event,
       date: entry.date ?? null,
-      reason: redact ? PUBLIC_TIMELINE_NOTES[event] || null : entry.reason ?? null,
+      reason: redact
+        ? event === contractEvent.disputeOpened
+          ? null
+          : PUBLIC_TIMELINE_NOTES[event] || null
+        : entry.reason ?? null,
       actor: redact ? null : entry.actor ?? null,
       refundCents: redact ? null : entry.refundCents ?? null,
     });
@@ -3165,12 +3169,16 @@ export const contractService = {
         throw new Error(contractErrors.DISPUTE_NOT_OPEN);
       }
       // Immediate containment: a banned party must not wait for carrier
-      // delivery (could be days) to lose access. The ruling is already
-      // persisted, so a failure here is logged rather than thrown;
-      // completeReturnForRefund re-applies the (idempotent) ban.
+      // delivery (could be days) to lose access. Record applied timestamps so
+      // an explicit interim unban isn't undone at completion time, while any
+      // failed ban here is still retried in completeReturnForRefund.
+      const banFieldUpdates = {};
       if (banMember && contract.memberId) {
         try {
-          await applyBan(contract.memberId, "member", { adminActor, reason });
+          const banRes = await applyBan(contract.memberId, "member", { adminActor, reason });
+          if (banRes) {
+            banFieldUpdates["pendingResolution.memberBanAppliedAt"] = new Date();
+          }
         } catch (banErr) {
           console.error(
             `[RETURN_FOR_REFUND_BAN] contract ${contract._id} member ban failed:`,
@@ -3180,11 +3188,24 @@ export const contractService = {
       }
       if (banUser && contract.clientId) {
         try {
-          await applyBan(contract.clientId, "client", { adminActor, reason });
+          const banRes = await applyBan(contract.clientId, "client", { adminActor, reason });
+          if (banRes) {
+            banFieldUpdates["pendingResolution.userBanAppliedAt"] = new Date();
+          }
         } catch (banErr) {
           console.error(
             `[RETURN_FOR_REFUND_BAN] contract ${contract._id} client ban failed:`,
             banErr?.message || banErr
+          );
+        }
+      }
+      if (Object.keys(banFieldUpdates).length > 0) {
+        try {
+          await contractRepository.updateById(contract._id, { $set: banFieldUpdates });
+        } catch (markErr) {
+          console.error(
+            `[RETURN_FOR_REFUND_BAN] contract ${contract._id} failed to record ban timestamps:`,
+            markErr?.message || markErr
           );
         }
       }
@@ -3381,10 +3402,10 @@ export const contractService = {
       throw err;
     }
 
-    if (banMember && contract.memberId) {
+    if (banMember && contract.memberId && !pr.memberBanAppliedAt) {
       await applyBan(contract.memberId, "member", { adminActor, reason });
     }
-    if (banUser && contract.clientId) {
+    if (banUser && contract.clientId && !pr.userBanAppliedAt) {
       await applyBan(contract.clientId, "client", { adminActor, reason });
     }
 

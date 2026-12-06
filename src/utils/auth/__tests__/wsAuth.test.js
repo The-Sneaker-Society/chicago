@@ -1,5 +1,9 @@
 import { verifyToken } from "@clerk/express";
-import { authorizeWsConnection, extractWsToken } from "../wsAuth.js";
+import {
+  authorizeWsConnection,
+  extractWsToken,
+  refreshWsAuthContext,
+} from "../wsAuth.js";
 import { clearkAuthorizeUser } from "../auth.js";
 
 jest.mock("@clerk/express", () => ({ verifyToken: jest.fn() }));
@@ -61,5 +65,35 @@ describe("authorizeWsConnection", () => {
     const adminCtx = { userId: "clerk_a", role: "admin", dbUser: null, isBanned: false };
     clearkAuthorizeUser.mockResolvedValue(adminCtx);
     await expect(authorizeWsConnection({ token: "t" })).resolves.toBe(adminCtx);
+  });
+});
+
+describe("refreshWsAuthContext", () => {
+  beforeEach(() => jest.resetAllMocks());
+
+  test("returns {} when authContext has no userId", async () => {
+    await expect(refreshWsAuthContext(undefined)).resolves.toEqual({});
+    await expect(refreshWsAuthContext({})).resolves.toEqual({});
+    expect(clearkAuthorizeUser).not.toHaveBeenCalled();
+  });
+
+  test("re-evaluates DB ban state so accounts banned mid-session fail live subscriptions", async () => {
+    const bannedLive = {
+      userId: "clerk_1",
+      role: "member",
+      dbUser: { _id: "m1", isActive: false },
+      isBanned: true,
+    };
+    clearkAuthorizeUser.mockResolvedValue(bannedLive);
+
+    const res = await refreshWsAuthContext({
+      userId: "clerk_1",
+      role: "member",
+      isBanned: false,
+    });
+
+    expect(clearkAuthorizeUser).toHaveBeenCalledWith({ req: { auth: { userId: "clerk_1" } } });
+    expect(res).toBe(bannedLive);
+    expect(res.isBanned).toBe(true);
   });
 });

@@ -60,10 +60,23 @@ describe("products resolver guards", () => {
     await expect(call(fn, memberCtx(), args)).resolves.toBeTruthy();
   });
 
-  test("createProductPaymentLink uses the caller's Connect account from dbUser", async () => {
+  test("deleteProductById and createProductPaymentLink pass caller memberId and Connect account", async () => {
+    productService.deleteProductById.mockResolvedValue(true);
+    await call(productResolvers.Mutation.deleteProductById, memberCtx(), { id: "p1" });
+    expect(productService.deleteProductById).toHaveBeenCalledWith("p1", "m1");
+
     productService.createPaymentLink.mockResolvedValue("https://pay");
     await call(productResolvers.Mutation.createProductPaymentLink, memberCtx(), { productId: "p1" });
-    expect(productService.createPaymentLink).toHaveBeenCalledWith("p1", "acct_1");
+    expect(productService.createPaymentLink).toHaveBeenCalledWith("p1", "acct_1", "m1");
+  });
+
+  test("createProductPaymentLink translates MEMBER_STRIPE_NOT_CONNECTED to UserInputError", async () => {
+    productService.createPaymentLink.mockRejectedValue(new Error("MEMBER_STRIPE_NOT_CONNECTED"));
+    await expect(
+      call(productResolvers.Mutation.createProductPaymentLink, memberCtx({ stripeConnectAccountId: "" }), {
+        productId: "p1",
+      })
+    ).rejects.toThrow(UserInputError);
   });
 });
 
@@ -82,6 +95,16 @@ describe("createMember guard", () => {
     await expect(create({ ...unprovisioned, userId: "clerk_attacker" })).rejects.toThrow(
       "clerkId must match"
     );
+    expect(memberService.createMember).not.toHaveBeenCalled();
+  });
+
+  test("rejects non-member roles (e.g. client or admin) creating a member profile", async () => {
+    await expect(
+      create({ userId: "clerk_new", role: "client", dbUser: null, isBanned: false })
+    ).rejects.toThrow(ForbiddenError);
+    await expect(
+      create({ userId: "clerk_new", role: "admin", dbUser: null, isBanned: false })
+    ).rejects.toThrow(ForbiddenError);
     expect(memberService.createMember).not.toHaveBeenCalled();
   });
 

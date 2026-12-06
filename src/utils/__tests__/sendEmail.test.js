@@ -72,6 +72,18 @@ describe("sendEmail hardening", () => {
     expect(sendMail.mock.calls[0][0].from).toBe("noreply@custom.com");
   });
 
+  test("resolves src/emails/... relative paths from sibling directory when cwd is outside repo root", async () => {
+    process.env.EMAIL_USER = "u";
+    process.env.EMAIL_PASS = "p";
+    const cwdSpy = jest.spyOn(process, "cwd").mockReturnValue("/tmp");
+    try {
+      await sendEmail("S", "a@b.com", { firstName: "Mo" }, "src/emails/account_suspended.html");
+      expect(sendMail.mock.calls[0][0].html).toContain("Hi Mo,");
+    } finally {
+      cwdSpy.mockRestore();
+    }
+  });
+
   test("order_canceled_neutral template renders", async () => {
     process.env.EMAIL_USER = "u";
     process.env.EMAIL_PASS = "p";

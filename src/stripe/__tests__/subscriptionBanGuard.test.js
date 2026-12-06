@@ -48,10 +48,10 @@ describe("customer.subscription.created ban guard", () => {
   });
   afterEach(() => warnSpy.mockRestore());
 
-  const dispatch = async (type = "customer.subscription.created") => {
+  const dispatch = async (type = "customer.subscription.created", status = "active") => {
     stripe.webhooks.constructEvent.mockReturnValue({
       type,
-      data: { object: { id: "sub_1", customer: "cus_1", status: "active" } },
+      data: { object: { id: "sub_1", customer: "cus_1", status } },
     });
     await handleStripeWebhook(
       { headers: { "stripe-signature": "sig" }, rawBody: "{}" },
@@ -91,10 +91,25 @@ describe("customer.subscription.created ban guard", () => {
     expect(syncStripeDataToKV).toHaveBeenCalledWith("cus_1");
   });
 
-  test("other subscription events don't trigger the ban lookup", async () => {
-    await dispatch("customer.subscription.updated");
+  test("customer.subscription.created with incomplete status still triggers ban cancel for banned member", async () => {
+    memberRepository.findByStripeCustomerId.mockResolvedValue({ _id: "m1", isActive: false });
+    await dispatch("customer.subscription.created", "incomplete");
+    expect(cancelMemberSubscriptionImmediately).toHaveBeenCalledWith("cus_1");
+    expect(syncStripeDataToKV).not.toHaveBeenCalled();
+  });
+
+  test("customer.subscription.updated (active/trialing/incomplete) also enforces ban guard", async () => {
+    memberRepository.findByStripeCustomerId.mockResolvedValue({ _id: "m1", isActive: false });
+    await dispatch("customer.subscription.updated", "active");
+    expect(cancelMemberSubscriptionImmediately).toHaveBeenCalledWith("cus_1");
+    expect(syncStripeDataToKV).not.toHaveBeenCalled();
+  });
+
+  test("customer.subscription.updated (canceled) and non-subscription events skip ban lookup", async () => {
+    await dispatch("customer.subscription.updated", "canceled");
+    await dispatch("invoice.paid");
     expect(memberRepository.findByStripeCustomerId).not.toHaveBeenCalled();
-    expect(syncStripeDataToKV).toHaveBeenCalledWith("cus_1");
+    expect(syncStripeDataToKV).toHaveBeenCalledTimes(2);
   });
 
   test("cancel failure surfaces to Stripe (non-2xx → retry) instead of silently activating", async () => {

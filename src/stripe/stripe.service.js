@@ -721,7 +721,13 @@ const CANCELABLE_SUBSCRIPTION_STATUSES = [
   "past_due",
   "unpaid",
   "paused",
+  "incomplete",
 ];
+
+const isAlreadyCanceledStripeError = (err) =>
+  err?.code === "resource_missing" ||
+  err?.statusCode === 404 ||
+  /already canceled|no such subscription/i.test(err?.message || "");
 
 /**
  * Immediately cancels (not at period end) every live subscription for a
@@ -741,25 +747,47 @@ export const cancelMemberSubscriptionImmediately = async (customerId) => {
   });
 
   const canceledIds = [];
+  let firstError = null;
   for (const sub of subscriptions?.data || []) {
     if (!CANCELABLE_SUBSCRIPTION_STATUSES.includes(sub.status)) continue;
-    await stripe.subscriptions.cancel(sub.id);
-    canceledIds.push(sub.id);
+    try {
+      await stripe.subscriptions.cancel(sub.id);
+      canceledIds.push(sub.id);
+    } catch (err) {
+      if (isAlreadyCanceledStripeError(err)) continue;
+      if (!firstError) firstError = err;
+      console.error(
+        `cancelMemberSubscriptionImmediately: failed to cancel ${sub.id}:`,
+        err?.message || err
+      );
+    }
   }
 
-  try {
-    await syncStripeDataToKV(customerId);
-  } catch (syncError) {
-    console.error(
-      "cancelMemberSubscriptionImmediately: KV sync failed:",
-      syncError?.message || syncError
+  if (canceledIds.length > 0 || !firstError) {
+    try {
+      await syncStripeDataToKV(customerId);
+    } catch (syncError) {
+      console.error(
+        "cancelMemberSubscriptionImmediately: KV sync failed:",
+        syncError?.message || syncError
+      );
+    }
+
+    // Only overwrite "inactive" when a live subscription was actually canceled
+    // so never-subscribed members don't drift from Redis KV ("none").
+    const mongoFilter =
+      canceledIds.length > 0
+        ? { stripeCustomerId: customerId }
+        : { stripeCustomerId: customerId, subscriptionStatus: { $ne: "inactive" } };
+    await MemberModel.updateOne(
+      mongoFilter,
+      { $set: { subscriptionStatus: "canceled" } }
     );
   }
 
-  await MemberModel.updateOne(
-    { stripeCustomerId: customerId },
-    { $set: { subscriptionStatus: "canceled" } }
-  );
+  if (firstError) {
+    throw firstError;
+  }
 
   return { canceledSubscriptionIds: canceledIds };
 };

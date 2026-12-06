@@ -285,6 +285,13 @@ describe("approveReturnForRefund", () => {
         expect.objectContaining({ isActive: false, suspendedAt: expect.any(Date) })
       );
       expect(stripeService.cancelMemberSubscriptionImmediately).toHaveBeenCalledWith("cus_m1");
+      // Applied-ban timestamps recorded so interim unbans stay lifted.
+      expect(contractRepository.updateById).toHaveBeenCalledWith("c1", {
+        $set: {
+          "pendingResolution.memberBanAppliedAt": expect.any(Date),
+          "pendingResolution.userBanAppliedAt": expect.any(Date),
+        },
+      });
       // Deferred flags are still persisted for the audit trail.
       expect(contractRepository.updateIfStatus.mock.calls[0][2].pendingResolution).toEqual(
         expect.objectContaining({ banMember: true, banUser: true })
@@ -488,6 +495,30 @@ describe("completeReturnForRefund", () => {
 
     await expect(contractService.completeReturnForRefund("c1", { adminActor: "admin:9" })).resolves.toBe(true);
     expect(memberRepository.updateById).not.toHaveBeenCalled();
+  });
+
+  test("completeReturnForRefund does NOT re-ban a party that was banned at approval time and unbanned in the interim", async () => {
+    contractRepository.findById.mockResolvedValue(
+      awaiting({
+        banMember: true,
+        memberBanAppliedAt: new Date("2026-10-10T00:00:00Z"),
+      })
+    );
+    memberLedgerRepository.findOutstandingByMember.mockResolvedValue([]);
+    contractRepository.updateIfStatus.mockResolvedValue({ _id: "c1" });
+    stripeService.refundContractPayment.mockResolvedValue({ id: "re_1" });
+    stripeService.releasePayoutToMember.mockResolvedValue({ id: "tr_1" });
+    // Explicitly unbanned during the return window:
+    memberRepository.findById.mockResolvedValue({
+      _id: "m1",
+      stripeConnectAccountId: "acct_1",
+      isActive: true,
+      suspendedAt: null,
+    });
+
+    await expect(contractService.completeReturnForRefund("c1", { adminActor: "admin:9" })).resolves.toBe(true);
+    expect(memberRepository.updateById).not.toHaveBeenCalled();
+    expect(stripeService.cancelMemberSubscriptionImmediately).not.toHaveBeenCalled();
   });
 
   test("resolveDisputeForUser sets public-safe banReason on banned accounts", async () => {

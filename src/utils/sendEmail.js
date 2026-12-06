@@ -7,11 +7,15 @@ const DEFAULT_FROM = "support@thesneakersociety.com";
 
 // Template paths are historically passed relative to the process cwd
 // ("src/emails/test.html"). Resolve absolute paths as-is, then cwd, then the
-// package root so it also works from the babel `build/` output.
+// sibling compiled directory (build/emails/... when running compiled code
+// without src/), then the package root.
 const resolveTemplatePath = (pathToEmailFile) => {
   if (path.isAbsolute(pathToEmailFile)) return pathToEmailFile;
   const fromCwd = path.resolve(process.cwd(), pathToEmailFile);
   if (fs.existsSync(fromCwd)) return fromCwd;
+  const strippedSrc = pathToEmailFile.replace(/^src[\\/]/, "");
+  const fromBuildSibling = path.resolve(__dirname, "..", strippedSrc);
+  if (fs.existsSync(fromBuildSibling)) return fromBuildSibling;
   return path.resolve(__dirname, "..", "..", pathToEmailFile);
 };
 

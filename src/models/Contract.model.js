@@ -45,6 +45,8 @@ const PendingResolutionSchema = new mongoose.Schema(
     payoutCents: { type: Number },
     banUser: { type: Boolean },
     banMember: { type: Boolean },
+    memberBanAppliedAt: { type: Date, default: null },
+    userBanAppliedAt: { type: Date, default: null },
     reason: { type: String },
     approvedBy: { type: String },
     approvedAt: { type: Date },

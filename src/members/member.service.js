@@ -232,6 +232,7 @@ export const memberService = {
           state: 1,
           isActive: 1,
           subscriptionStatus: 1,
+          contractsDisabled: 1,
         },
       },
     ];
@@ -528,7 +529,7 @@ export const memberService = {
     if (!parent.following?.length) return [];
     return memberRepository.findMembersByIds(
       parent.following,
-      "firstName lastName businessName state isActive subscriptionStatus"
+      "firstName lastName businessName state isActive subscriptionStatus contractsDisabled deletedAt suspendedAt"
     );
   },
 
@@ -536,7 +537,7 @@ export const memberService = {
     if (!parent.followers?.length) return [];
     return memberRepository.findMembersByIds(
       parent.followers,
-      "firstName lastName businessName state isActive subscriptionStatus"
+      "firstName lastName businessName state isActive subscriptionStatus contractsDisabled deletedAt suspendedAt"
     );
   },
 };
