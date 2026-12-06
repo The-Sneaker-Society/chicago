@@ -93,6 +93,23 @@ const MemberSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    suspendedAt: {
+      type: Date,
+      default: null,
+    },
+    bannedBy: {
+      type: String,
+      default: null,
+    },
+    moderationHistory: [
+      {
+        action: { type: String },
+        at: { type: Date },
+        by: { type: String },
+        internalReason: { type: String },
+        publicReason: { type: String },
+      },
+    ],
     following: [
       {
         type: mongoose.Schema.Types.ObjectId,

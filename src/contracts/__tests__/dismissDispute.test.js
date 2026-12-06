@@ -133,17 +133,19 @@ describe("dismissDispute (false alarm)", () => {
   test("applies per-party bans", async () => {
     contractRepository.findById.mockResolvedValue(flaggedContract());
     contractRepository.updateIfStatus.mockResolvedValue({});
+    memberRepository.findById.mockResolvedValueOnce({ _id: "m1", isActive: true });
+    userRepository.findById.mockResolvedValueOnce({ _id: "u1", isActive: true });
     memberRepository.updateById.mockResolvedValue({});
     userRepository.updateUserById.mockResolvedValue({});
 
     await contractService.dismissDispute("c1", { banMember: true, banUser: true });
     expect(memberRepository.updateById).toHaveBeenCalledWith(
       "m1",
-      expect.objectContaining({ isActive: false })
+      expect.objectContaining({ isActive: false, suspendedAt: expect.any(Date) })
     );
     expect(userRepository.updateUserById).toHaveBeenCalledWith(
       "u1",
-      expect.objectContaining({ isActive: false })
+      expect.objectContaining({ isActive: false, suspendedAt: expect.any(Date) })
     );
   });
 

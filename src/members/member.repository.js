@@ -9,6 +9,10 @@ export const memberRepository = {
     return await MemberModel.findOne({ clerkId });
   },
 
+  async findByStripeCustomerId(stripeCustomerId) {
+    return await MemberModel.findOne({ stripeCustomerId });
+  },
+
   async findById(id) {
     return await MemberModel.findById(id);
   },

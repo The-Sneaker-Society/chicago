@@ -714,6 +714,56 @@ export const cancelMemberSubscription = async (customerId) => {
   }
 };
 
+// Subscription states that still entitle (or may still bill) a member.
+const CANCELABLE_SUBSCRIPTION_STATUSES = [
+  "active",
+  "trialing",
+  "past_due",
+  "unpaid",
+  "paused",
+];
+
+/**
+ * Immediately cancels (not at period end) every live subscription for a
+ * customer. Used by account suspension — a banned member must stop being
+ * billed and lose entitlement right away. Idempotent: already-canceled
+ * subscriptions are skipped, so repeated calls are safe.
+ */
+export const cancelMemberSubscriptionImmediately = async (customerId) => {
+  if (!customerId) {
+    throw new Error("Missing customer Id");
+  }
+
+  const subscriptions = await stripe.subscriptions.list({
+    customer: customerId,
+    status: "all",
+    limit: 100,
+  });
+
+  const canceledIds = [];
+  for (const sub of subscriptions?.data || []) {
+    if (!CANCELABLE_SUBSCRIPTION_STATUSES.includes(sub.status)) continue;
+    await stripe.subscriptions.cancel(sub.id);
+    canceledIds.push(sub.id);
+  }
+
+  try {
+    await syncStripeDataToKV(customerId);
+  } catch (syncError) {
+    console.error(
+      "cancelMemberSubscriptionImmediately: KV sync failed:",
+      syncError?.message || syncError
+    );
+  }
+
+  await MemberModel.updateOne(
+    { stripeCustomerId: customerId },
+    { $set: { subscriptionStatus: "canceled" } }
+  );
+
+  return { canceledSubscriptionIds: canceledIds };
+};
+
 export const reactivateMemberSubscription = async (customerId, priceId) => {
   if (!customerId) {
     throw new Error("Missing customer Id");
@@ -796,6 +846,14 @@ export const reactivateMemberSubscription = async (customerId, priceId) => {
   }
 };
 
+// Missing/invalid period ends (e.g. a canceled-and-synced KV record) must yield
+// null — `new Date(undefined * 1000).toISOString()` throws RangeError.
+const periodEndToIso = (epochSeconds) => {
+  if (!epochSeconds) return null;
+  const date = new Date(Number(epochSeconds) * 1000);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+};
+
 export const getMemberSubscriptionDetails = async (customerId) => {
   if (!customerId) {
     throw Error("Missing customer Id");
@@ -809,7 +867,7 @@ export const getMemberSubscriptionDetails = async (customerId) => {
       const subData = JSON.parse(stripeData);
       return {
         status: subData.status,
-        currentPeriodEnd: new Date(subData.currentPeriodEnd * 1000).toISOString(),
+        currentPeriodEnd: periodEndToIso(subData.currentPeriodEnd),
         paymentMethod: subData.paymentMethod ?? null,
         cancelAtPeriodEnd: subData.cancelAtPeriodEnd ?? false,
         isPaused: subData.isPaused ?? false,
@@ -832,7 +890,7 @@ export const getMemberSubscriptionDetails = async (customerId) => {
 
       const subscriptionDetails = {
         status: sub.status,
-        currentPeriodEnd: new Date(sub.current_period_end * 1000).toISOString(),
+        currentPeriodEnd: periodEndToIso(sub.current_period_end),
         paymentMethod:
           pm && typeof pm !== "string"
             ? { brand: pm.card?.brand ?? null, last4: pm.card?.last4 ?? null }

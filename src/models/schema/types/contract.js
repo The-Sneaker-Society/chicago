@@ -584,6 +584,7 @@ const contractTypeDefs = gql`
     approveReturnForRefund(contractId: ID!, refundCents: Int!, payoutCents: Int, banUser: Boolean, banMember: Boolean, reason: String): Boolean!
     completeReturnForRefund(contractId: ID!): Boolean!
     setMemberDebtCapOverride(memberId: ID!, capCents: Int): Boolean!
+    adminUnbanAccount(partyId: ID!, partyRole: String!, reason: String): Boolean!
     proposeChangeOrder(input: ProposeChangeOrderInput!): ChangeOrder!
     declineChangeOrder(contractId: ID!, changeOrderId: ID!, reason: String): Boolean!
     cancelChangeOrder(contractId: ID!, changeOrderId: ID!): Boolean!

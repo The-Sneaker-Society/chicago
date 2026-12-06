@@ -75,6 +75,13 @@ describe("clearkAuthorizeUser", () => {
     expect(ctx.isBanned).toBe(true);
   });
 
+  test("isBanned is true when dbUser.suspendedAt is set", async () => {
+    clerkClient.users.getUser.mockResolvedValue(clerk({ role: "member" }));
+    memberRepository.findByClerkId.mockResolvedValue({ _id: "m1", isActive: true, suspendedAt: new Date() });
+    const ctx = await clearkAuthorizeUser({ req: { auth: { userId: "clerk1" } } });
+    expect(ctx.isBanned).toBe(true);
+  });
+
   test("admins get isBanned: false", async () => {
     clerkClient.users.getUser.mockResolvedValue(clerk({ role: "admin" }));
     const ctx = await clearkAuthorizeUser({ req: { auth: { userId: "clerk1" } } });

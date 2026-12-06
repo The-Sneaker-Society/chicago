@@ -182,6 +182,7 @@ export const memberService = {
     const matchStage = {
       isActive: true,
       deletedAt: null,
+      suspendedAt: null,
       ...(excludeIds.length > 0 && { _id: { $nin: excludeIds } }),
     };
 
@@ -405,6 +406,11 @@ export const memberService = {
 
     const target = await memberRepository.findById(targetId);
     if (!target) throw new Error("TARGET_MEMBER_NOT_FOUND");
+    // Suspended/inactive members are invisible to the directory; reuse the
+    // not-found code so following can't be used to probe ban status.
+    if (target.isActive === false || target.deletedAt || target.suspendedAt) {
+      throw new Error("TARGET_MEMBER_NOT_FOUND");
+    }
 
     await memberRepository.addFollowerIds(currentMember._id, targetId, "follow");
 

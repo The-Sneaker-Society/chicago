@@ -59,6 +59,8 @@ export const clearkAuthorizeUser = async ({ req }) => {
     userId: auth.userId,
     role,
     dbUser,
-    isBanned: Boolean(dbUser && (dbUser.isActive === false || dbUser.deletedAt)),
+    isBanned: Boolean(
+      dbUser && (dbUser.isActive === false || dbUser.deletedAt || dbUser.suspendedAt)
+    ),
   };
 };

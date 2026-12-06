@@ -1,7 +1,9 @@
 import { ForbiddenError, UserInputError } from "apollo-server-core";
-import { contractService } from "../contracts/contract.service.js";
+import { contractService, sanitizeTimelineForDisplay } from "../contracts/contract.service.js";
 import { contractErrors } from "../contracts/contract.constants.js";
 import { ledgerErrors } from "../member-ledger/member-ledger.constants.js";
+import { moderationService } from "../moderation/moderation.service.js";
+import { moderationErrors } from "../moderation/moderation.constants.js";
 import {
   requireAuth,
   requireAuthAllowBanned,
@@ -825,6 +827,31 @@ const Mutation = {
       throw new Error(e.message || e);
     }
   }),
+  // Lifts a suspension applied by banAccount (or a legacy dispute ban).
+  // Idempotent: unbanning an active account is a successful no-op.
+  adminUnbanAccount: requireAdmin(async (parent, args, ctx) => {
+    try {
+      if (!/^[a-f\d]{24}$/i.test(String(args.partyId))) {
+        throw new UserInputError("Invalid account id");
+      }
+      await moderationService.unbanAccount({
+        partyId: args.partyId,
+        partyRole: args.partyRole,
+        adminActor: `admin:${ctx.userId}`,
+        internalReason: args.reason,
+      });
+      return true;
+    } catch (e) {
+      if (e instanceof UserInputError) throw e;
+      if (e.message === moderationErrors.ACCOUNT_NOT_FOUND) {
+        throw new UserInputError("Account not found");
+      }
+      if (e.message === moderationErrors.INVALID_PARTY_ROLE) {
+        throw new UserInputError("partyRole must be 'member' or 'client'");
+      }
+      throw new Error(e.message || e);
+    }
+  }),
   proposeChangeOrder: requireMember(async (parent, args, ctx) => {
     try {
       return await contractService.proposeChangeOrder(
@@ -925,6 +952,11 @@ const ChangeOrder = {
 };
 
 const Contract = {
+  // Full audit trail is admin-only; parties get the redacted view.
+  timeline(parent, args, ctx) {
+    if (ctx?.role === "admin") return parent?.timeline || [];
+    return sanitizeTimelineForDisplay(parent?.timeline);
+  },
   changeOrders(parent) {
     return parent?.changeOrders || [];
   },

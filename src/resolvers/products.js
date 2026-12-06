@@ -1,19 +1,20 @@
 import { UserInputError } from "apollo-server-core";
 
 import { productService } from "../products/product.service.js";
+import { requireAuth, requireMember } from "../auth/guards.js";
 
 const Query = {
-  async products(parent, args, ctx, info) {
+  products: requireAuth(async (parent, args, ctx, info) => {
     try {
       return await productService.getProducts();
     } catch (e) {
       throw new Error(e);
     }
-  },
+  }),
 };
 
 const Mutation = {
-  async createProduct(parent, args, ctx, info) {
+  createProduct: requireMember(async (parent, args, ctx, info) => {
     const { name, price, description } = args;
     try {
       // ctx.dbUser._id is the Mongo id of the authenticated member (owner of
@@ -28,8 +29,8 @@ const Mutation = {
     } catch (e) {
       throw new Error(e);
     }
-  },
-  async deleteProductById(parent, args, ctx, info) {
+  }),
+  deleteProductById: requireMember(async (parent, args, ctx, info) => {
     try {
       return await productService.deleteProductById(args.id);
     } catch (e) {
@@ -38,14 +39,14 @@ const Mutation = {
       }
       throw new Error(e);
     }
-  },
-  async createProductPaymentLink(parent, args, ctx, info) {
+  }),
+  createProductPaymentLink: requireMember(async (parent, args, ctx, info) => {
     try {
       const { productId } = args;
 
       return await productService.createPaymentLink(
         productId,
-        ctx.stripeConnectAccountId
+        ctx.dbUser?.stripeConnectAccountId
       );
     } catch (e) {
       if (e.message === "PRODUCT_NOT_FOUND") {
@@ -53,7 +54,7 @@ const Mutation = {
       }
       throw new Error(e);
     }
-  },
+  }),
 };
 
 export default { Query, Mutation };

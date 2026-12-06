@@ -16,7 +16,12 @@ const guard = (predicate, message) => (resolver) =>
   };
 
 const isBannedCtx = (ctx) =>
-  Boolean(ctx?.isBanned || ctx?.dbUser?.isActive === false || ctx?.dbUser?.deletedAt);
+  Boolean(
+    ctx?.isBanned ||
+      ctx?.dbUser?.isActive === false ||
+      ctx?.dbUser?.deletedAt ||
+      ctx?.dbUser?.suspendedAt
+  );
 
 // Suspended (banned) accounts keep a valid Clerk session, so every
 // non-admin guard must reject them explicitly.

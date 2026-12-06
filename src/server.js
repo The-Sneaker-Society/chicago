@@ -7,6 +7,7 @@ import typeDefs from "./models/schema/index";
 import resolvers from "./resolvers";
 import connectDb from "./config/db";
 import { clearkAuthorizeUser, getRequestAuth } from "./utils/auth/auth";
+import { authorizeWsConnection } from "./utils/auth/wsAuth";
 import { makeExecutableSchema } from "@graphql-tools/schema";
 import { WebSocketServer } from "ws";
 import { useServer } from "graphql-ws/lib/use/ws";
@@ -123,7 +124,29 @@ async function startApolloServer() {
     path: "/subscriptions",
   });
 
-  const serverCleanup = useServer({ schema }, wsServer);
+  const serverCleanup = useServer(
+    {
+      schema,
+      // Authenticate the socket up front: the Clerk token travels in
+      // connectionParams. Unauthenticated or suspended users are refused at
+      // connect time (graphql-ws closes with 4403 when onConnect returns false).
+      onConnect: async (ctx) => {
+        try {
+          ctx.extra.authContext = await authorizeWsConnection(ctx.connectionParams);
+          return true;
+        } catch (err) {
+          console.warn("[WS] connection rejected:", err?.message || err);
+          return false;
+        }
+      },
+      // Same context shape as HTTP requests so resolver guards work unchanged.
+      context: (ctx) => ({
+        ...(ctx.extra?.authContext || {}),
+        redis,
+      }),
+    },
+    wsServer
+  );
 
   const server = new ApolloServer({
     schema,
