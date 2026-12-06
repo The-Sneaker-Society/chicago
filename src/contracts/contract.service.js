@@ -46,6 +46,7 @@ import {
   contractErrors,
   platformFee,
   disputableStatuses,
+  IN_FLIGHT_WIND_DOWN_STATUSES,
   UNBOXING_MIN_PHOTOS,
   HIGH_VALUE_PHOTO_THRESHOLD,
   PUBLIC_SUSPENSION_REASON,
@@ -280,6 +281,159 @@ const derivePublicResolutionOutcome = (contract) => {
   const winningEvent = bestEvent || lastUndatedEvent;
   return winningEvent ? PUBLIC_TIMELINE_NOTES[winningEvent] || null : null;
 };
+
+const RETURN_SHIPPED_CYCLE_EVENTS = [
+  contractEvent.returnShipped,
+  contractEvent.returnDelivered,
+  contractEvent.returnForRefundDelivered,
+];
+
+const hasOutboundLabelArtifact = (contract) =>
+  Boolean(
+    contract?.outboundLabelUrl ||
+      contract?.outboundTransactionId ||
+      contract?.outboundShipmentId
+  );
+
+const isReturnAuthorizedForMember = (contract) => {
+  if (!contract) return false;
+  if (
+    contract.status === contractStatus.readyForReturn ||
+    contract.status === contractStatus.awaitingReturnForRefund
+  ) {
+    return true;
+  }
+  if (contract.status === contractStatus.underManualReview) {
+    return Boolean(
+      hasOutboundLabelArtifact(contract) ||
+        contract.outboundLabelStatus === outboundLabelStatus.failed ||
+        contract.outboundLabelStatus === outboundLabelStatus.purchasing
+    );
+  }
+  return false;
+};
+
+const findLatestTimelineMatch = (timeline = [], eventNames = []) => {
+  const events = Array.isArray(eventNames) ? eventNames : [eventNames];
+  let best = null;
+  let lastUndated = null;
+  const list = Array.isArray(timeline) ? timeline : [];
+  for (let i = 0; i < list.length; i += 1) {
+    const entry = list[i];
+    if (!events.includes(entry?.event)) continue;
+    const time = entry.date ? new Date(entry.date).getTime() : NaN;
+    if (!Number.isFinite(time)) {
+      lastUndated = { entry, time: NaN, index: i };
+      continue;
+    }
+    if (!best || time >= best.time) {
+      best = { entry, time, index: i };
+    }
+  }
+  return best || lastUndated;
+};
+
+const hasEventAtOrAfterBoundary = (timeline = [], targetEvents = [], boundaryEvents = []) => {
+  const list = Array.isArray(timeline) ? timeline : [];
+  const boundary = findLatestTimelineMatch(list, boundaryEvents);
+  for (let i = 0; i < list.length; i += 1) {
+    const entry = list[i];
+    if (!targetEvents.includes(entry?.event)) continue;
+    if (!boundary) return true;
+    const entryTime = entry.date ? new Date(entry.date).getTime() : NaN;
+    if (Number.isFinite(entryTime) && Number.isFinite(boundary.time)) {
+      if (entryTime > boundary.time || (entryTime === boundary.time && i >= boundary.index)) {
+        return true;
+      }
+    } else if (i >= boundary.index) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const hasReturnShippedInCurrentCycle = (contract) => {
+  if (!contract) return false;
+  if (
+    contract.status === contractStatus.returnShipped ||
+    contract.status === contractStatus.deliveredToUser
+  ) {
+    return true;
+  }
+  if (contract.status === contractStatus.awaitingReturnForRefund) {
+    if (contract.pendingResolution?.returnDeliveredAt) {
+      return true;
+    }
+    return hasEventAtOrAfterBoundary(
+      contract.timeline,
+      RETURN_SHIPPED_CYCLE_EVENTS,
+      [
+        contractEvent.returnForRefundApproved,
+        contractEvent.disputeOpened,
+        contractEvent.chargebackOpened,
+      ]
+    );
+  }
+  if (contract.status === contractStatus.underManualReview) {
+    if (
+      contract.preDisputeStatus === contractStatus.returnShipped ||
+      contract.preDisputeStatus === contractStatus.deliveredToUser
+    ) {
+      return true;
+    }
+    return hasEventAtOrAfterBoundary(
+      contract.timeline,
+      RETURN_SHIPPED_CYCLE_EVENTS,
+      [contractEvent.disputeOpened, contractEvent.chargebackOpened]
+    );
+  }
+  return false;
+};
+
+const resolveServicePrice = (contract) =>
+  contract?.price != null
+    ? Number(contract.price)
+    : contract?.proposedPrice != null
+    ? Number(contract.proposedPrice)
+    : null;
+
+const formatTracking = (tracking) =>
+  tracking
+    ? {
+        carrier: tracking.carrier || null,
+        trackingNumber: tracking.trackingNumber || null,
+      }
+    : null;
+
+const loadCounterpartyDisplayName = async (contract, isClient, cache = null) => {
+  if (!contract) return null;
+  if (isClient) {
+    if (!contract.memberId) return null;
+    const key = `m:${String(contract.memberId)}`;
+    if (cache && cache.has(key)) return cache.get(key);
+    const member = await memberRepository.findById(contract.memberId);
+    const displayName = member?.businessName || member?.firstName || null;
+    if (cache) cache.set(key, displayName);
+    return displayName;
+  }
+  if (!contract.clientId) return null;
+  const key = `u:${String(contract.clientId)}`;
+  if (cache && cache.has(key)) return cache.get(key);
+  const client = await userRepository.findById(contract.clientId);
+  const displayName = client?.firstName || null;
+  if (cache) cache.set(key, displayName);
+  return displayName;
+};
+
+const computeCanReturnShip = (contract, isMemberOfContract, returnMarkedShipped) =>
+  Boolean(
+    isMemberOfContract &&
+      !returnMarkedShipped &&
+      (contract.status === contractStatus.readyForReturn ||
+        contract.status === contractStatus.awaitingReturnForRefund ||
+        (contract.status === contractStatus.underManualReview &&
+          hasOutboundLabelArtifact(contract)))
+  );
 
 const toMessagePayload = (msg) => ({
   id: msg._id,
@@ -1784,17 +1938,18 @@ export const contractService = {
    */
   async ensureOutboundLabel(
     contractId,
-    { actor = "system", isAdmin = false, throwOnError = true } = {}
+    {
+      actor = "system",
+      isAdmin = false,
+      allowApprovedReturn = false,
+      throwOnError = true,
+    } = {}
   ) {
     const contract = await contractRepository.findById(contractId);
     if (!contract) {
       throw new Error(contractErrors.CONTRACT_NOT_FOUND);
     }
-    if (
-      contract.outboundLabelUrl ||
-      contract.outboundTransactionId ||
-      contract.outboundShipmentId
-    ) {
+    if (hasOutboundLabelArtifact(contract)) {
       return true;
     }
 
@@ -1805,6 +1960,11 @@ export const contractService = {
         contractStatus.awaitingReturnForRefund,
         contractStatus.underManualReview
       );
+    } else if (allowApprovedReturn) {
+      allowed.push(contractStatus.awaitingReturnForRefund);
+      if (contract.outboundLabelStatus === outboundLabelStatus.failed) {
+        allowed.push(contractStatus.underManualReview);
+      }
     }
     if (!allowed.includes(contract.status)) {
       throw new Error(contractErrors.OUTBOUND_LABEL_NOT_READY);
@@ -1899,6 +2059,7 @@ export const contractService = {
     return await this.ensureOutboundLabel(contractId, {
       actor: isAdmin ? `admin:${ctx.userId || "unknown"}` : "member",
       isAdmin,
+      allowApprovedReturn: !isAdmin,
       throwOnError: true,
     });
   },
@@ -2357,31 +2518,93 @@ export const contractService = {
     if (contract.status === contractStatus.returnShipped) {
       return true;
     }
-    if (contract.status !== contractStatus.readyForReturn) {
-      throw new Error(contractErrors.BAD_TRANSITION);
-    }
-    if (
-      !contract.outboundLabelUrl &&
-      !contract.outboundTransactionId &&
-      !contract.outboundShipmentId
-    ) {
-      // A manual "shipped" click is a final chance to mint; if Shippo still
-      // fails, do not advance into a label-less shipment.
-      await this.ensureOutboundLabel(contractId, {
-        actor: "member",
-        isAdmin: false,
-        throwOnError: true,
+    if (contract.status === contractStatus.readyForReturn) {
+      if (!hasOutboundLabelArtifact(contract)) {
+        // A manual "shipped" click is a final chance to mint; if Shippo still
+        // fails, do not advance into a label-less shipment.
+        await this.ensureOutboundLabel(contractId, {
+          actor: "member",
+          isAdmin: false,
+          throwOnError: true,
+        });
+      }
+      const fresh = await contractRepository.findById(contractId);
+      if (!fresh?.outboundTracking?.trackingNumber && !fresh?.outboundLabelUrl) {
+        throw new Error(contractErrors.OUTBOUND_LABEL_NOT_READY);
+      }
+      // transitionTo returns the updated doc — resolvers expose Boolean!.
+      await this.transitionTo(contractId, contractStatus.returnShipped, {
+        timelinePayload: { event: contractEvent.returnShipped },
       });
+      return true;
     }
-    const fresh = await contractRepository.findById(contractId);
-    if (!fresh?.outboundTracking?.trackingNumber && !fresh?.outboundLabelUrl) {
-      throw new Error(contractErrors.OUTBOUND_LABEL_NOT_READY);
+    if (contract.status === contractStatus.awaitingReturnForRefund) {
+      if (!hasOutboundLabelArtifact(contract)) {
+        await this.ensureOutboundLabel(contractId, {
+          actor: "member",
+          isAdmin: false,
+          allowApprovedReturn: true,
+          throwOnError: true,
+        });
+      }
+      const fresh = await contractRepository.findById(contractId);
+      if (!fresh?.outboundTracking?.trackingNumber && !fresh?.outboundLabelUrl) {
+        throw new Error(contractErrors.OUTBOUND_LABEL_NOT_READY);
+      }
+      if (hasReturnShippedInCurrentCycle(fresh)) {
+        return true;
+      }
+      const updated = await contractRepository.updateIfStatusUnlocked(
+        contractId,
+        contractStatus.awaitingReturnForRefund,
+        {
+          $push: {
+            timeline: {
+              event: contractEvent.returnShipped,
+              date: new Date(),
+              actor: "member",
+              reason:
+                "Member marked return shipment dropped off (awaiting return for refund)",
+            },
+          },
+        }
+      );
+      if (!updated) {
+        throw new Error(contractErrors.BAD_TRANSITION);
+      }
+      return true;
     }
-    // transitionTo returns the updated doc — resolvers expose Boolean!.
-    await this.transitionTo(contractId, contractStatus.returnShipped, {
-      timelinePayload: { event: contractEvent.returnShipped },
-    });
-    return true;
+    if (contract.status === contractStatus.underManualReview) {
+      if (
+        !hasOutboundLabelArtifact(contract) ||
+        (!contract.outboundTracking?.trackingNumber && !contract.outboundLabelUrl)
+      ) {
+        throw new Error(contractErrors.OUTBOUND_LABEL_NOT_READY);
+      }
+      if (hasReturnShippedInCurrentCycle(contract)) {
+        return true;
+      }
+      const updated = await contractRepository.updateIfStatusUnlocked(
+        contractId,
+        contractStatus.underManualReview,
+        {
+          $push: {
+            timeline: {
+              event: contractEvent.returnShipped,
+              date: new Date(),
+              actor: "member",
+              reason:
+                "Member marked return shipment dropped off while under manual review",
+            },
+          },
+        }
+      );
+      if (!updated) {
+        throw new Error(contractErrors.BAD_TRANSITION);
+      }
+      return true;
+    }
+    throw new Error(contractErrors.BAD_TRANSITION);
   },
 
   /**
@@ -2399,7 +2622,7 @@ export const contractService = {
     if (contract.memberId.toString() !== memberDbId.toString()) {
       throw new Error(contractErrors.UNAUTHORIZED);
     }
-    if (contract.status !== contractStatus.readyForReturn) {
+    if (!isReturnAuthorizedForMember(contract)) {
       throw new Error(contractErrors.BAD_TRANSITION);
     }
     const RETURN_PACKAGING_SOFT_MAX = 3;
@@ -3837,9 +4060,51 @@ export const contractService = {
   },
 
   /**
+   * Wind-down guard predicate for suspended members: authorizes only
+   * member-owned contracts in states where return shipping, label retry,
+   * or return-packaging photo uploads are permitted.
+   */
+  async canMemberWindDownContract(contractId, memberDbId, action) {
+    if (!contractId || !memberDbId) return false;
+    const contract = await contractRepository.findByIdForParty(
+      contractId,
+      memberDbId
+    );
+    if (
+      !contract ||
+      !contract.memberId ||
+      String(contract.memberId) !== String(memberDbId)
+    ) {
+      return false;
+    }
+    if (action === "uploadReturnPackagingPhotos") {
+      return isReturnAuthorizedForMember(contract);
+    }
+    if (action === "retryOutboundLabel") {
+      return Boolean(
+        contract.status === contractStatus.readyForReturn ||
+          contract.status === contractStatus.awaitingReturnForRefund ||
+          (contract.status === contractStatus.underManualReview &&
+            contract.outboundLabelStatus === outboundLabelStatus.failed)
+      );
+    }
+    if (action === "markReturnShipped") {
+      return Boolean(
+        contract.status === contractStatus.readyForReturn ||
+          contract.status === contractStatus.returnShipped ||
+          contract.status === contractStatus.awaitingReturnForRefund ||
+          (contract.status === contractStatus.underManualReview &&
+            hasOutboundLabelArtifact(contract))
+      );
+    }
+    return false;
+  },
+
+  /**
    * Read-only account & dispute summary reachable by banned accounts via
-   * requireAuthAllowBanned. Exposes only public-safe suspension info and
-   * party-owned dispute summaries (never internal admin memos or PII).
+   * requireAuthAllowBanned. Exposes only public-safe suspension info,
+   * party-owned dispute summaries, and in-flight wind-down contracts
+   * (never internal admin memos or PII).
    */
   async getMyAccountStatus(ctx) {
     const role = ctx?.role || "";
@@ -3858,6 +4123,7 @@ export const contractService = {
             ? null
             : dbUser?.banReason || (isBanned ? PUBLIC_SUSPENSION_REASON : null),
         disputes: [],
+        inFlightContracts: [],
       };
     }
 
@@ -3885,17 +4151,67 @@ export const contractService = {
       status: c.status,
       shoeBrand: c.shoeDetails?.brand || null,
       shoeModel: c.shoeDetails?.model || null,
-      servicePrice:
-        c.price != null
-          ? Number(c.price)
-          : c.proposedPrice != null
-          ? Number(c.proposedPrice)
-          : null,
+      servicePrice: resolveServicePrice(c),
       declaredMarketValue:
         c.declaredMarketValue != null ? Number(c.declaredMarketValue) : null,
       resolutionOutcome: derivePublicResolutionOutcome(c),
       updatedAt: c.updatedAt ? new Date(c.updatedAt).toISOString() : null,
     }));
+
+    const inFlight = allContracts.filter((c) =>
+      IN_FLIGHT_WIND_DOWN_STATUSES.includes(c.status)
+    );
+    inFlight.sort(
+      (a, b) =>
+        new Date(b.updatedAt || b.createdAt || 0).getTime() -
+        new Date(a.updatedAt || a.createdAt || 0).getTime()
+    );
+
+    const displayNameCache = new Map();
+    const inFlightContracts = await Promise.all(
+      inFlight.map(async (c) => {
+        const isMemberOfContract =
+          role === "member" &&
+          Boolean(c.memberId && String(c.memberId) === String(dbUser._id));
+        const isClientOfContract = c.clientId
+          ? String(c.clientId) === String(dbUser._id)
+          : role === "client";
+        const counterpartyDisplayName = await loadCounterpartyDisplayName(
+          c,
+          isClientOfContract,
+          displayNameCache
+        );
+        const returnMarkedShipped = hasReturnShippedInCurrentCycle(c);
+        const canReturnShip = computeCanReturnShip(
+          c,
+          isMemberOfContract,
+          returnMarkedShipped
+        );
+        return {
+          id: c._id.toString(),
+          orderRef: c.orderRef || null,
+          status: c.status,
+          payoutStatus: c.payoutStatus || null,
+          shoeBrand: c.shoeDetails?.brand || null,
+          shoeModel: c.shoeDetails?.model || null,
+          servicePrice: resolveServicePrice(c),
+          declaredMarketValue:
+            c.declaredMarketValue != null ? Number(c.declaredMarketValue) : null,
+          counterpartyDisplayName,
+          inboundTracking: formatTracking(c.inboundTracking),
+          outboundTracking: formatTracking(c.outboundTracking),
+          outboundLabelUrl: isMemberOfContract ? c.outboundLabelUrl || null : null,
+          outboundLabelStatus: c.outboundLabelStatus || null,
+          returnPackagingPhotos: Array.isArray(c.returnPackagingPhotos)
+            ? c.returnPackagingPhotos.filter(Boolean)
+            : [],
+          chatId: c.chatId ? c.chatId.toString() : null,
+          canReturnShip,
+          returnMarkedShipped,
+          updatedAt: c.updatedAt ? new Date(c.updatedAt).toISOString() : null,
+        };
+      })
+    );
 
     return {
       isBanned,
@@ -3906,6 +4222,7 @@ export const contractService = {
       })(),
       banReason: dbUser.banReason || (isBanned ? PUBLIC_SUSPENSION_REASON : null),
       disputes,
+      inFlightContracts,
     };
   },
 
@@ -3927,15 +4244,10 @@ export const contractService = {
       throw new Error(contractErrors.CONTRACT_NOT_FOUND);
     }
 
-    const isClient = contract.clientId && String(contract.clientId) === String(partyDbId);
-    let counterpartyDisplayName = null;
-    if (isClient && contract.memberId) {
-      const member = await memberRepository.findById(contract.memberId);
-      counterpartyDisplayName = member?.businessName || member?.firstName || null;
-    } else if (!isClient && contract.clientId) {
-      const client = await userRepository.findById(contract.clientId);
-      counterpartyDisplayName = client?.firstName || null;
-    }
+    const isClient = Boolean(
+      contract.clientId && String(contract.clientId) === String(partyDbId)
+    );
+    const counterpartyDisplayName = await loadCounterpartyDisplayName(contract, isClient);
 
     return {
       id: contract._id.toString(),
@@ -3944,27 +4256,108 @@ export const contractService = {
       payoutStatus: contract.payoutStatus || null,
       shoeBrand: contract.shoeDetails?.brand || null,
       shoeModel: contract.shoeDetails?.model || null,
-      servicePrice:
-        contract.price != null
-          ? Number(contract.price)
-          : contract.proposedPrice != null
-          ? Number(contract.proposedPrice)
-          : null,
+      servicePrice: resolveServicePrice(contract),
       declaredMarketValue:
         contract.declaredMarketValue != null ? Number(contract.declaredMarketValue) : null,
       counterpartyDisplayName,
-      inboundTracking: contract.inboundTracking
-        ? {
-            carrier: contract.inboundTracking.carrier || null,
-            trackingNumber: contract.inboundTracking.trackingNumber || null,
-          }
-        : null,
-      outboundTracking: contract.outboundTracking
-        ? {
-            carrier: contract.outboundTracking.carrier || null,
-            trackingNumber: contract.outboundTracking.trackingNumber || null,
-          }
-        : null,
+      inboundTracking: formatTracking(contract.inboundTracking),
+      outboundTracking: formatTracking(contract.outboundTracking),
+      resolutionOutcome: derivePublicResolutionOutcome(contract),
+      timeline: sanitizeTimelineForParty(contract.timeline),
+      createdAt: contract.createdAt ? new Date(contract.createdAt).toISOString() : null,
+      updatedAt: contract.updatedAt ? new Date(contract.updatedAt).toISOString() : null,
+    };
+  },
+
+  /**
+   * Party-scoped wind-down contract detail reachable by banned accounts via
+   * requireAuthAllowBanned. Redacts checkout links, inbound labels, PII, and
+   * admin/debt memos while providing read-only chat history and return-action flags.
+   */
+  async getMyWindDownContract(orderRef, ctx) {
+    const partyDbId = ctx?.dbUser?._id;
+    if (!orderRef || !partyDbId) {
+      throw new Error(contractErrors.CONTRACT_NOT_FOUND);
+    }
+
+    let contract = await contractRepository.findByOrderRefForParty(orderRef, partyDbId);
+    if (!contract && mongoose.Types.ObjectId.isValid(orderRef)) {
+      contract = await contractRepository.findByIdForParty(orderRef, partyDbId);
+    }
+    if (!contract) {
+      throw new Error(contractErrors.CONTRACT_NOT_FOUND);
+    }
+
+    const isMember =
+      ctx?.role === "member" &&
+      Boolean(contract.memberId && String(contract.memberId) === String(partyDbId));
+    const isClient = contract.clientId
+      ? String(contract.clientId) === String(partyDbId)
+      : ctx?.role === "client";
+    const counterpartyDisplayName = await loadCounterpartyDisplayName(contract, isClient);
+
+    let chatMessages = [];
+    if (contract.chatId) {
+      const messages = await chatRepository.findMessagesByChatId(contract.chatId);
+      chatMessages = (messages || []).map((m) => ({
+        id: m._id != null ? m._id.toString() : String(m.id || ""),
+        senderId: m.senderId ? m.senderId.toString() : "",
+        senderType: m.senderType || "USER",
+        content: m.content || "",
+        type: m.type || null,
+        createdAt: m.createdAt ? new Date(m.createdAt).toISOString() : null,
+        metadata: m.metadata
+          ? {
+              price: m.metadata.price != null ? Number(m.metadata.price) : null,
+              status: m.metadata.status || null,
+              title: m.metadata.title || null,
+              changeOrderType: m.metadata.changeOrderType || null,
+            }
+          : null,
+      }));
+    }
+
+    const isInFlight = IN_FLIGHT_WIND_DOWN_STATUSES.includes(contract.status);
+    const returnMarkedShipped = hasReturnShippedInCurrentCycle(contract);
+    const canReturnShip = computeCanReturnShip(contract, isMember, returnMarkedShipped);
+    const canRetryOutboundLabel = Boolean(
+      isMember &&
+        !hasOutboundLabelArtifact(contract) &&
+        (contract.status === contractStatus.readyForReturn ||
+          contract.status === contractStatus.awaitingReturnForRefund ||
+          (contract.status === contractStatus.underManualReview &&
+            contract.outboundLabelStatus === outboundLabelStatus.failed))
+    );
+    const canUploadReturnPhotos = Boolean(
+      isMember &&
+        isReturnAuthorizedForMember(contract) &&
+        (contract.returnPackagingPhotos || []).length < 3
+    );
+
+    return {
+      id: contract._id.toString(),
+      orderRef: contract.orderRef || null,
+      status: contract.status,
+      payoutStatus: contract.payoutStatus || null,
+      shoeBrand: contract.shoeDetails?.brand || null,
+      shoeModel: contract.shoeDetails?.model || null,
+      servicePrice: resolveServicePrice(contract),
+      declaredMarketValue:
+        contract.declaredMarketValue != null ? Number(contract.declaredMarketValue) : null,
+      counterpartyDisplayName,
+      inboundTracking: formatTracking(contract.inboundTracking),
+      outboundTracking: formatTracking(contract.outboundTracking),
+      outboundLabelUrl: isMember && isInFlight ? contract.outboundLabelUrl || null : null,
+      outboundLabelStatus: contract.outboundLabelStatus || null,
+      returnPackagingPhotos: Array.isArray(contract.returnPackagingPhotos)
+        ? contract.returnPackagingPhotos.filter(Boolean)
+        : [],
+      chatId: contract.chatId ? contract.chatId.toString() : null,
+      chatMessages,
+      canReturnShip,
+      canRetryOutboundLabel,
+      canUploadReturnPhotos,
+      returnMarkedShipped,
       resolutionOutcome: derivePublicResolutionOutcome(contract),
       timeline: sanitizeTimelineForParty(contract.timeline),
       createdAt: contract.createdAt ? new Date(contract.createdAt).toISOString() : null,

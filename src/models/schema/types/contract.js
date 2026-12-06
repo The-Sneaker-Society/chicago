@@ -512,12 +512,78 @@ const contractTypeDefs = gql`
     updatedAt: String
   }
 
+  type WindDownContractSummary {
+    id: ID!
+    orderRef: String
+    status: String!
+    payoutStatus: String
+    shoeBrand: String
+    shoeModel: String
+    servicePrice: Float
+    declaredMarketValue: Float
+    counterpartyDisplayName: String
+    inboundTracking: TrackingDetails
+    outboundTracking: TrackingDetails
+    outboundLabelUrl: String
+    outboundLabelStatus: String
+    returnPackagingPhotos: [String!]!
+    chatId: ID
+    canReturnShip: Boolean!
+    returnMarkedShipped: Boolean!
+    updatedAt: String
+  }
+
+  type WindDownChatMessageMetadata {
+    price: Float
+    status: String
+    title: String
+    changeOrderType: String
+  }
+
+  type WindDownChatMessage {
+    id: ID!
+    senderId: String!
+    senderType: String!
+    content: String!
+    type: String
+    createdAt: String
+    metadata: WindDownChatMessageMetadata
+  }
+
+  type WindDownContractDetail {
+    id: ID!
+    orderRef: String
+    status: String!
+    payoutStatus: String
+    shoeBrand: String
+    shoeModel: String
+    servicePrice: Float
+    declaredMarketValue: Float
+    counterpartyDisplayName: String
+    inboundTracking: TrackingDetails
+    outboundTracking: TrackingDetails
+    outboundLabelUrl: String
+    outboundLabelStatus: String
+    returnPackagingPhotos: [String!]!
+    chatId: ID
+    chatMessages: [WindDownChatMessage!]!
+    canReturnShip: Boolean!
+    canRetryOutboundLabel: Boolean!
+    canUploadReturnPhotos: Boolean!
+    returnMarkedShipped: Boolean!
+    resolutionOutcome: String
+    timeline: [UserDisputeTimelineItem!]!
+    createdAt: String
+    updatedAt: String
+  }
+
   type AccountStatus {
     isBanned: Boolean!
     role: String!
     suspendedAt: String
     banReason: String
     disputes: [UserDisputeSummary!]!
+    inFlightContracts: [WindDownContractSummary!]!
   }
 
   type UserDisputeTimelineItem {
@@ -559,6 +625,7 @@ const contractTypeDefs = gql`
     memberDebtStatus(memberId: ID!): MemberDebtStatus!
     myAccountStatus: AccountStatus!
     myDisputeView(orderRef: String!): UserDisputeDetail
+    myWindDownContract(orderRef: String!): WindDownContractDetail
   }
 
   type Mutation {

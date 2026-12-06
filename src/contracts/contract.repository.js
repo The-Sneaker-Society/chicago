@@ -5,6 +5,7 @@ import {
   contractEvent,
   payoutStatus,
   changeOrderStatus,
+  outboundLabelStatus,
 } from "./contract.constants.js";
 
 // Aggregation pipelines do NOT cast query values, so string ids must be
@@ -433,5 +434,33 @@ export const contractRepository = {
       },
       { new: true }
     );
+  },
+
+  /**
+   * Returns true if the member owns at least one return-authorized contract
+   * that still has room for return-packaging photos (< 3 photos). Used by
+   * wind-down photo upload guards for suspended members.
+   */
+  async hasReturnPhotoWindDownContract(memberId) {
+    if (!memberId) return false;
+    const doc = await ContractModel.findOne({
+      memberId,
+      "returnPackagingPhotos.2": { $exists: false },
+      $or: [
+        { status: contractStatus.readyForReturn },
+        { status: contractStatus.awaitingReturnForRefund },
+        {
+          status: contractStatus.underManualReview,
+          $or: [
+            { outboundLabelUrl: { $nin: [null, ""] } },
+            { outboundTransactionId: { $nin: [null, ""] } },
+            { outboundShipmentId: { $nin: [null, ""] } },
+            { outboundLabelStatus: outboundLabelStatus.failed },
+            { outboundLabelStatus: outboundLabelStatus.purchasing },
+          ],
+        },
+      ],
+    }).select("_id");
+    return Boolean(doc);
   },
 };

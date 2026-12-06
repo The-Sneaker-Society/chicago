@@ -1,31 +1,40 @@
 import { imageService } from './image.service.js';
-import { requireAuth } from '../auth/guards.js';
+import { ROLES, requireAuth, requireAuthWindDown } from '../auth/guards.js';
+import { contractRepository } from '../contracts/contract.repository.js';
+
+const canUploadReturnWindDownPhoto = (_, ctx) =>
+  ctx?.role === ROLES.MEMBER &&
+  contractRepository.hasReturnPhotoWindDownContract(ctx.dbUser?._id);
 
 // Role auth via guards; per-image ownership checks stay in the resolvers.
 const Mutation = {
-  requestImageUpload: requireAuth(async (_, { filename, fileType }, ctx) => {
-    return await imageService.getMockUploadTicket(ctx.userId, filename);
-  }),
-
-  confirmImageUpload: requireAuth(async (_, { key, filename, fileType }, ctx) => {
-    const ownerDbId = ctx.dbUser._id.toString();
-    const res = await imageService.saveImagePointer(ownerDbId, key, filename, fileType);
-    const doc = typeof res.toObject === 'function' ? res.toObject() : res;
-    const idVal = doc._id ? doc._id.toString() : doc.id;
-
-    let url;
-    try {
-      url = await imageService.getMockViewUrl(ctx.userId, doc.key);
-    } catch {
-      try {
-        url = await imageService.getMockViewUrl(ownerDbId, doc.key);
-      } catch {
-        url = `https://placehold.co/600x400?text=Unavailable`;
-      }
+  requestImageUpload: requireAuthWindDown(canUploadReturnWindDownPhoto)(
+    async (_, { filename, fileType }, ctx) => {
+      return await imageService.getMockUploadTicket(ctx.userId, filename);
     }
+  ),
 
-    return { ...doc, id: idVal, url };
-  }),
+  confirmImageUpload: requireAuthWindDown(canUploadReturnWindDownPhoto)(
+    async (_, { key, filename, fileType }, ctx) => {
+      const ownerDbId = ctx.dbUser._id.toString();
+      const res = await imageService.saveImagePointer(ownerDbId, key, filename, fileType);
+      const doc = typeof res.toObject === 'function' ? res.toObject() : res;
+      const idVal = doc._id ? doc._id.toString() : doc.id;
+
+      let url;
+      try {
+        url = await imageService.getMockViewUrl(ctx.userId, doc.key);
+      } catch {
+        try {
+          url = await imageService.getMockViewUrl(ownerDbId, doc.key);
+        } catch {
+          url = `https://placehold.co/600x400?text=Unavailable`;
+        }
+      }
+
+      return { ...doc, id: idVal, url };
+    }
+  ),
 
   updateImage: requireAuth(async (_, { id, filename, fileType }, ctx) => {
     const ownerDbId = ctx.dbUser._id.toString();
