@@ -63,7 +63,9 @@ describe("deferred outbound label lifecycle", () => {
       contractService.ensureOutboundLabel("c1", { actor: "member", throwOnError: true })
     ).resolves.toBe(true);
 
-    expect(shippingRepository.claimOutboundLabel).toHaveBeenCalledWith("c1");
+    expect(shippingRepository.claimOutboundLabel).toHaveBeenCalledWith("c1", {
+      allowedStatuses: [contractStatus.readyForReturn],
+    });
     expect(shippingRepository.saveLabels).toHaveBeenCalledWith(
       "c1",
       "outbound",

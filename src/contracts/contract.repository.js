@@ -7,6 +7,7 @@ import {
   changeOrderStatus,
   outboundLabelStatus,
 } from "./contract.constants.js";
+import { hasReturnShippedInCurrentCycle } from "./contract.windDown.js";
 
 // Aggregation pipelines do NOT cast query values, so string ids must be
 // converted explicitly or `$in` silently matches nothing.
@@ -436,6 +437,51 @@ export const contractRepository = {
     );
   },
 
+  async addReturnPackagingPhotos(id, expectedStatus, keys = [], { maxPhotos = 3 } = {}) {
+    return await ContractModel.findOneAndUpdate(
+      {
+        _id: id,
+        status: expectedStatus,
+        disputeResolutionInProgress: { $ne: true },
+        [`returnPackagingPhotos.${maxPhotos - 1}`]: { $exists: false },
+      },
+      {
+        $push: {
+          returnPackagingPhotos: { $each: keys, $slice: maxPhotos },
+          timeline: { event: contractEvent.returnPackagingPhotosUploaded, date: new Date() },
+        },
+      },
+      { new: true }
+    );
+  },
+
+  async recordFrozenReturnShipped(id, expectedStatus, timelineEntry, { sinceDate = null } = {}) {
+    const matchCondition = {
+      event: {
+        $in: [
+          contractEvent.returnShipped,
+          contractEvent.returnDelivered,
+          contractEvent.returnForRefundDelivered,
+        ],
+      },
+      ...(sinceDate ? { date: { $gte: sinceDate } } : { actor: "member" }),
+    };
+    return await ContractModel.findOneAndUpdate(
+      {
+        _id: id,
+        status: expectedStatus,
+        disputeResolutionInProgress: { $ne: true },
+        timeline: { $not: { $elemMatch: matchCondition } },
+      },
+      {
+        $push: {
+          timeline: timelineEntry,
+        },
+      },
+      { new: true }
+    );
+  },
+
   /**
    * Returns true if the member owns at least one return-authorized contract
    * that still has room for return-packaging photos (< 3 photos). Used by
@@ -443,14 +489,21 @@ export const contractRepository = {
    */
   async hasReturnPhotoWindDownContract(memberId) {
     if (!memberId) return false;
-    const doc = await ContractModel.findOne({
+    const docs = await ContractModel.find({
       memberId,
       "returnPackagingPhotos.2": { $exists: false },
+      disputeResolutionInProgress: { $ne: true },
       $or: [
         { status: contractStatus.readyForReturn },
-        { status: contractStatus.awaitingReturnForRefund },
+        {
+          status: contractStatus.awaitingReturnForRefund,
+          "pendingResolution.returnDeliveredAt": null,
+        },
         {
           status: contractStatus.underManualReview,
+          preDisputeStatus: {
+            $nin: [contractStatus.returnShipped, contractStatus.deliveredToUser],
+          },
           $or: [
             { outboundLabelUrl: { $nin: [null, ""] } },
             { outboundTransactionId: { $nin: [null, ""] } },
@@ -460,7 +513,7 @@ export const contractRepository = {
           ],
         },
       ],
-    }).select("_id");
-    return Boolean(doc);
+    }).select("status preDisputeStatus pendingResolution.returnDeliveredAt timeline");
+    return Array.isArray(docs) && docs.some((c) => !hasReturnShippedInCurrentCycle(c));
   },
 };

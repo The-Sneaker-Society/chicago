@@ -56,6 +56,14 @@ import {
   CHANGE_ORDER_ELIGIBLE_STATUSES,
   outboundLabelStatus,
 } from "./contract.constants.js";
+import {
+  hasOutboundLabelArtifact,
+  isReturnAuthorizedForMember,
+  findLatestTimelineMatch,
+  hasEventAtOrAfterBoundary,
+  hasReturnShippedInCurrentCycle,
+  isValidReturnPhotoKey,
+} from "./contract.windDown.js";
 
 // Mongo status value -> camelCase response key, derived so it can never
 // drift out of sync with contractStatus.
@@ -174,6 +182,8 @@ const PUBLIC_TIMELINE_NOTES = Object.freeze({
   [contractEvent.latePaymentRefunded]: "Late payment automatically refunded",
   [contractEvent.returnAddressUpdated]: "Return shipping address updated",
   [contractEvent.outboundLabelFailed]: "Return shipping label delayed",
+  [contractEvent.labelGenerationFailed]: "Shipping label delayed",
+  [contractEvent.outboundServiceFallback]: "Shipping service adjusted",
 });
 
 const isRedactedTimelineEvent = (eventName = "") =>
@@ -183,6 +193,9 @@ const isRedactedTimelineEvent = (eventName = "") =>
   eventName.startsWith("CHARGEBACK_") ||
   eventName.startsWith("RETURN_FOR_REFUND_") ||
   eventName === contractEvent.latePaymentRefunded ||
+  eventName === contractEvent.outboundLabelFailed ||
+  eventName === contractEvent.labelGenerationFailed ||
+  eventName === contractEvent.outboundServiceFallback ||
   INTERNAL_DEBT_EVENTS.has(eventName) ||
   INTERNAL_ADMIN_EVENTS.has(eventName);
 
@@ -280,114 +293,6 @@ const derivePublicResolutionOutcome = (contract) => {
   }
   const winningEvent = bestEvent || lastUndatedEvent;
   return winningEvent ? PUBLIC_TIMELINE_NOTES[winningEvent] || null : null;
-};
-
-const RETURN_SHIPPED_CYCLE_EVENTS = [
-  contractEvent.returnShipped,
-  contractEvent.returnDelivered,
-  contractEvent.returnForRefundDelivered,
-];
-
-const hasOutboundLabelArtifact = (contract) =>
-  Boolean(
-    contract?.outboundLabelUrl ||
-      contract?.outboundTransactionId ||
-      contract?.outboundShipmentId
-  );
-
-const isReturnAuthorizedForMember = (contract) => {
-  if (!contract) return false;
-  if (
-    contract.status === contractStatus.readyForReturn ||
-    contract.status === contractStatus.awaitingReturnForRefund
-  ) {
-    return true;
-  }
-  if (contract.status === contractStatus.underManualReview) {
-    return Boolean(
-      hasOutboundLabelArtifact(contract) ||
-        contract.outboundLabelStatus === outboundLabelStatus.failed ||
-        contract.outboundLabelStatus === outboundLabelStatus.purchasing
-    );
-  }
-  return false;
-};
-
-const findLatestTimelineMatch = (timeline = [], eventNames = []) => {
-  const events = Array.isArray(eventNames) ? eventNames : [eventNames];
-  let best = null;
-  let lastUndated = null;
-  const list = Array.isArray(timeline) ? timeline : [];
-  for (let i = 0; i < list.length; i += 1) {
-    const entry = list[i];
-    if (!events.includes(entry?.event)) continue;
-    const time = entry.date ? new Date(entry.date).getTime() : NaN;
-    if (!Number.isFinite(time)) {
-      lastUndated = { entry, time: NaN, index: i };
-      continue;
-    }
-    if (!best || time >= best.time) {
-      best = { entry, time, index: i };
-    }
-  }
-  return best || lastUndated;
-};
-
-const hasEventAtOrAfterBoundary = (timeline = [], targetEvents = [], boundaryEvents = []) => {
-  const list = Array.isArray(timeline) ? timeline : [];
-  const boundary = findLatestTimelineMatch(list, boundaryEvents);
-  for (let i = 0; i < list.length; i += 1) {
-    const entry = list[i];
-    if (!targetEvents.includes(entry?.event)) continue;
-    if (!boundary) return true;
-    const entryTime = entry.date ? new Date(entry.date).getTime() : NaN;
-    if (Number.isFinite(entryTime) && Number.isFinite(boundary.time)) {
-      if (entryTime > boundary.time || (entryTime === boundary.time && i >= boundary.index)) {
-        return true;
-      }
-    } else if (i >= boundary.index) {
-      return true;
-    }
-  }
-  return false;
-};
-
-const hasReturnShippedInCurrentCycle = (contract) => {
-  if (!contract) return false;
-  if (
-    contract.status === contractStatus.returnShipped ||
-    contract.status === contractStatus.deliveredToUser
-  ) {
-    return true;
-  }
-  if (contract.status === contractStatus.awaitingReturnForRefund) {
-    if (contract.pendingResolution?.returnDeliveredAt) {
-      return true;
-    }
-    return hasEventAtOrAfterBoundary(
-      contract.timeline,
-      RETURN_SHIPPED_CYCLE_EVENTS,
-      [
-        contractEvent.returnForRefundApproved,
-        contractEvent.disputeOpened,
-        contractEvent.chargebackOpened,
-      ]
-    );
-  }
-  if (contract.status === contractStatus.underManualReview) {
-    if (
-      contract.preDisputeStatus === contractStatus.returnShipped ||
-      contract.preDisputeStatus === contractStatus.deliveredToUser
-    ) {
-      return true;
-    }
-    return hasEventAtOrAfterBoundary(
-      contract.timeline,
-      RETURN_SHIPPED_CYCLE_EVENTS,
-      [contractEvent.disputeOpened, contractEvent.chargebackOpened]
-    );
-  }
-  return false;
 };
 
 const resolveServicePrice = (contract) =>
@@ -1952,6 +1857,9 @@ export const contractService = {
     if (hasOutboundLabelArtifact(contract)) {
       return true;
     }
+    if (contract.disputeResolutionInProgress) {
+      throw new Error(contractErrors.OUTBOUND_LABEL_NOT_READY);
+    }
 
     const allowed = [contractStatus.readyForReturn];
     if (isAdmin) {
@@ -1970,7 +1878,9 @@ export const contractService = {
       throw new Error(contractErrors.OUTBOUND_LABEL_NOT_READY);
     }
 
-    const claimed = await shippingRepository.claimOutboundLabel(contractId);
+    const claimed = await shippingRepository.claimOutboundLabel(contractId, {
+      allowedStatuses: allowed,
+    });
     if (!claimed) {
       const fresh = await contractRepository.findById(contractId);
       if (
@@ -1979,6 +1889,9 @@ export const contractService = {
         fresh?.outboundShipmentId
       ) {
         return true;
+      }
+      if (fresh?.disputeResolutionInProgress || !allowed.includes(fresh?.status)) {
+        throw new Error(contractErrors.OUTBOUND_LABEL_NOT_READY);
       }
       throw new Error(contractErrors.OUTBOUND_LABEL_IN_PROGRESS);
     }
@@ -2529,12 +2442,18 @@ export const contractService = {
         });
       }
       const fresh = await contractRepository.findById(contractId);
-      if (!fresh?.outboundTracking?.trackingNumber && !fresh?.outboundLabelUrl) {
+      if (!fresh || fresh.status !== contractStatus.readyForReturn) {
+        throw new Error(contractErrors.BAD_TRANSITION);
+      }
+      if (!fresh.outboundTracking?.trackingNumber && !fresh.outboundLabelUrl) {
         throw new Error(contractErrors.OUTBOUND_LABEL_NOT_READY);
       }
-      // transitionTo returns the updated doc — resolvers expose Boolean!.
+      // Atomic CAS prevents concurrently flagged READY_TO_RETURN/UNDER_MANUAL_REVIEW
+      // contracts from being unfrozen back into RETURN_SHIPPED.
       await this.transitionTo(contractId, contractStatus.returnShipped, {
         timelinePayload: { event: contractEvent.returnShipped },
+        expectedStatus: contractStatus.readyForReturn,
+        conflictError: contractErrors.BAD_TRANSITION,
       });
       return true;
     }
@@ -2548,28 +2467,42 @@ export const contractService = {
         });
       }
       const fresh = await contractRepository.findById(contractId);
-      if (!fresh?.outboundTracking?.trackingNumber && !fresh?.outboundLabelUrl) {
+      if (!fresh || fresh.status !== contractStatus.awaitingReturnForRefund) {
+        throw new Error(contractErrors.BAD_TRANSITION);
+      }
+      if (!fresh.outboundTracking?.trackingNumber && !fresh.outboundLabelUrl) {
         throw new Error(contractErrors.OUTBOUND_LABEL_NOT_READY);
       }
       if (hasReturnShippedInCurrentCycle(fresh)) {
         return true;
       }
-      const updated = await contractRepository.updateIfStatusUnlocked(
+      const boundary = findLatestTimelineMatch(fresh.timeline, [
+        contractEvent.returnForRefundApproved,
+        contractEvent.disputeOpened,
+        contractEvent.chargebackOpened,
+      ]);
+      const sinceDate = boundary?.entry?.date ? new Date(boundary.entry.date) : null;
+      const updated = await contractRepository.recordFrozenReturnShipped(
         contractId,
         contractStatus.awaitingReturnForRefund,
         {
-          $push: {
-            timeline: {
-              event: contractEvent.returnShipped,
-              date: new Date(),
-              actor: "member",
-              reason:
-                "Member marked return shipment dropped off (awaiting return for refund)",
-            },
-          },
-        }
+          event: contractEvent.returnShipped,
+          date: new Date(),
+          actor: "member",
+          reason: "Member marked return shipment dropped off (awaiting return for refund)",
+        },
+        { sinceDate }
       );
       if (!updated) {
+        const after = await contractRepository.findById(contractId);
+        if (
+          after &&
+          after.status === contractStatus.awaitingReturnForRefund &&
+          !after.disputeResolutionInProgress &&
+          hasReturnShippedInCurrentCycle(after)
+        ) {
+          return true;
+        }
         throw new Error(contractErrors.BAD_TRANSITION);
       }
       return true;
@@ -2584,22 +2517,32 @@ export const contractService = {
       if (hasReturnShippedInCurrentCycle(contract)) {
         return true;
       }
-      const updated = await contractRepository.updateIfStatusUnlocked(
+      const boundary = findLatestTimelineMatch(contract.timeline, [
+        contractEvent.disputeOpened,
+        contractEvent.chargebackOpened,
+      ]);
+      const sinceDate = boundary?.entry?.date ? new Date(boundary.entry.date) : null;
+      const updated = await contractRepository.recordFrozenReturnShipped(
         contractId,
         contractStatus.underManualReview,
         {
-          $push: {
-            timeline: {
-              event: contractEvent.returnShipped,
-              date: new Date(),
-              actor: "member",
-              reason:
-                "Member marked return shipment dropped off while under manual review",
-            },
-          },
-        }
+          event: contractEvent.returnShipped,
+          date: new Date(),
+          actor: "member",
+          reason: "Member marked return shipment dropped off while under manual review",
+        },
+        { sinceDate }
       );
       if (!updated) {
+        const after = await contractRepository.findById(contractId);
+        if (
+          after &&
+          after.status === contractStatus.underManualReview &&
+          !after.disputeResolutionInProgress &&
+          hasReturnShippedInCurrentCycle(after)
+        ) {
+          return true;
+        }
         throw new Error(contractErrors.BAD_TRANSITION);
       }
       return true;
@@ -2613,6 +2556,10 @@ export const contractService = {
    * modal after printing, capped at a soft max of 3.
    */
   async uploadReturnPackagingPhotos(contractId, memberDbId, keys = []) {
+    const rawKeys = Array.isArray(keys) ? keys : [];
+    if (rawKeys.some((k) => !isValidReturnPhotoKey(k))) {
+      throw new Error(contractErrors.BAD_TRANSITION);
+    }
     const contract = memberDbId
       ? await contractRepository.findByIdForParty(contractId, memberDbId)
       : null;
@@ -2627,16 +2574,28 @@ export const contractService = {
     }
     const RETURN_PACKAGING_SOFT_MAX = 3;
     const room = Math.max(0, RETURN_PACKAGING_SOFT_MAX - (contract.returnPackagingPhotos || []).length);
-    const toAdd = (keys || []).slice(0, room);
+    const toAdd = rawKeys.map((k) => k.trim()).slice(0, room);
     if (toAdd.length === 0) {
       return true;
     }
-    await contractRepository.updateById(contractId, {
-      $push: {
-        returnPackagingPhotos: { $each: toAdd },
-        timeline: { event: contractEvent.returnPackagingPhotosUploaded, date: new Date() },
-      },
-    });
+    const updated = await contractRepository.addReturnPackagingPhotos(
+      contractId,
+      contract.status,
+      toAdd,
+      { maxPhotos: RETURN_PACKAGING_SOFT_MAX }
+    );
+    if (!updated) {
+      const fresh = await contractRepository.findById(contractId);
+      if (
+        fresh &&
+        isReturnAuthorizedForMember(fresh) &&
+        !fresh.disputeResolutionInProgress &&
+        (fresh.returnPackagingPhotos || []).length >= RETURN_PACKAGING_SOFT_MAX
+      ) {
+        return true;
+      }
+      throw new Error(contractErrors.BAD_TRANSITION);
+    }
     return true;
   },
 
@@ -4078,23 +4037,30 @@ export const contractService = {
       return false;
     }
     if (action === "uploadReturnPackagingPhotos") {
-      return isReturnAuthorizedForMember(contract);
+      return Boolean(
+        isReturnAuthorizedForMember(contract) &&
+          (contract.returnPackagingPhotos || []).length < 3
+      );
     }
     if (action === "retryOutboundLabel") {
       return Boolean(
-        contract.status === contractStatus.readyForReturn ||
-          contract.status === contractStatus.awaitingReturnForRefund ||
-          (contract.status === contractStatus.underManualReview &&
-            contract.outboundLabelStatus === outboundLabelStatus.failed)
+        !hasOutboundLabelArtifact(contract) &&
+          !hasReturnShippedInCurrentCycle(contract) &&
+          (contract.status === contractStatus.readyForReturn ||
+            contract.status === contractStatus.awaitingReturnForRefund ||
+            (contract.status === contractStatus.underManualReview &&
+              contract.outboundLabelStatus === outboundLabelStatus.failed))
       );
     }
     if (action === "markReturnShipped") {
       return Boolean(
         contract.status === contractStatus.readyForReturn ||
           contract.status === contractStatus.returnShipped ||
-          contract.status === contractStatus.awaitingReturnForRefund ||
+          (contract.status === contractStatus.awaitingReturnForRefund &&
+            !hasReturnShippedInCurrentCycle(contract)) ||
           (contract.status === contractStatus.underManualReview &&
-            hasOutboundLabelArtifact(contract))
+            hasOutboundLabelArtifact(contract) &&
+            !hasReturnShippedInCurrentCycle(contract))
       );
     }
     return false;
@@ -4113,15 +4079,15 @@ export const contractService = {
       ctx?.isBanned || dbUser?.isActive === false || dbUser?.deletedAt || dbUser?.suspendedAt
     );
 
-    if (!dbUser?._id || role === "admin") {
+    if (!isBanned || !dbUser?._id || role === "admin") {
       return {
         isBanned: role === "admin" ? false : isBanned,
         role,
         suspendedAt: null,
         banReason:
-          role === "admin"
+          role === "admin" || !isBanned
             ? null
-            : dbUser?.banReason || (isBanned ? PUBLIC_SUSPENSION_REASON : null),
+            : dbUser?.banReason || PUBLIC_SUSPENSION_REASON,
         disputes: [],
         inFlightContracts: [],
       };
@@ -4200,7 +4166,10 @@ export const contractService = {
           counterpartyDisplayName,
           inboundTracking: formatTracking(c.inboundTracking),
           outboundTracking: formatTracking(c.outboundTracking),
-          outboundLabelUrl: isMemberOfContract ? c.outboundLabelUrl || null : null,
+          outboundLabelUrl:
+            isMemberOfContract && isReturnAuthorizedForMember(c)
+              ? c.outboundLabelUrl || null
+              : null,
           outboundLabelStatus: c.outboundLabelStatus || null,
           returnPackagingPhotos: Array.isArray(c.returnPackagingPhotos)
             ? c.returnPackagingPhotos.filter(Boolean)
@@ -4347,7 +4316,10 @@ export const contractService = {
       counterpartyDisplayName,
       inboundTracking: formatTracking(contract.inboundTracking),
       outboundTracking: formatTracking(contract.outboundTracking),
-      outboundLabelUrl: isMember && isInFlight ? contract.outboundLabelUrl || null : null,
+      outboundLabelUrl:
+        isMember && isInFlight && isReturnAuthorizedForMember(contract)
+          ? contract.outboundLabelUrl || null
+          : null,
       outboundLabelStatus: contract.outboundLabelStatus || null,
       returnPackagingPhotos: Array.isArray(contract.returnPackagingPhotos)
         ? contract.returnPackagingPhotos.filter(Boolean)

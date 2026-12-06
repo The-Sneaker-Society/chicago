@@ -100,11 +100,15 @@ export const shippingRepository = {
    * a webhook replay from buying the same outbound label concurrently.
    * Stale PURCHASING leases expire so a crashed process can be retried.
    */
-  async claimOutboundLabel(contractId) {
+  async claimOutboundLabel(contractId, { allowedStatuses } = {}) {
     const staleBefore = new Date(Date.now() - OUTBOUND_LABEL_LEASE_MS);
     return await ContractModel.findOneAndUpdate(
       {
         _id: contractId,
+        disputeResolutionInProgress: { $ne: true },
+        ...(Array.isArray(allowedStatuses) && allowedStatuses.length > 0
+          ? { status: { $in: allowedStatuses } }
+          : {}),
         outboundLabelUrl: null,
         outboundTransactionId: null,
         outboundShipmentId: null,

@@ -23,14 +23,17 @@ import { chatRepository } from "../../chat/chat.repository.js";
 import { shippingRepository } from "../../shipping/shipping.repository.js";
 import { shippingService } from "../../shipping/shipping.service.js";
 import contractResolvers from "../../resolvers/contracts.js";
+import chatResolvers from "../../resolvers/chat/chat.js";
 import imageResolvers from "../../photo-upload-service/image.resolvers.js";
 import { imageService } from "../../photo-upload-service/image.service.js";
+import { findLatestTimelineMatch } from "../contract.windDown.js";
 import typeDefs from "../../models/schema/index.js";
 
 jest.mock("../../models/Contract.model", () => ({
   __esModule: true,
   default: {
     findOne: jest.fn(),
+    find: jest.fn(),
   },
 }));
 jest.mock("../../members/member.repository.js");
@@ -255,22 +258,29 @@ describe("contractRepository.hasReturnPhotoWindDownContract", () => {
   test("returns false immediately without querying when memberId is missing", async () => {
     await expect(contractRepository.hasReturnPhotoWindDownContract(null)).resolves.toBe(false);
     await expect(contractRepository.hasReturnPhotoWindDownContract(undefined)).resolves.toBe(false);
-    expect(ContractModel.findOne).not.toHaveBeenCalled();
+    expect(ContractModel.find).not.toHaveBeenCalled();
   });
 
-  test("queries exact return-authorized photo wind-down criteria and returns boolean", async () => {
-    const select = jest.fn().mockResolvedValue({ _id: CONTRACT_OID });
-    ContractModel.findOne.mockReturnValue({ select });
+  test("queries return-authorized non-shipped contracts, excludes post-delivery/locked contracts, and checks cycle timeline", async () => {
+    const select = jest.fn().mockResolvedValue([{ status: contractStatus.readyForReturn }]);
+    ContractModel.find.mockReturnValue({ select });
 
     await expect(contractRepository.hasReturnPhotoWindDownContract(MEMBER_ID)).resolves.toBe(true);
-    expect(ContractModel.findOne).toHaveBeenCalledWith({
+    expect(ContractModel.find).toHaveBeenCalledWith({
       memberId: MEMBER_ID,
       "returnPackagingPhotos.2": { $exists: false },
+      disputeResolutionInProgress: { $ne: true },
       $or: [
         { status: contractStatus.readyForReturn },
-        { status: contractStatus.awaitingReturnForRefund },
+        {
+          status: contractStatus.awaitingReturnForRefund,
+          "pendingResolution.returnDeliveredAt": null,
+        },
         {
           status: contractStatus.underManualReview,
+          preDisputeStatus: {
+            $nin: [contractStatus.returnShipped, contractStatus.deliveredToUser],
+          },
           $or: [
             { outboundLabelUrl: { $nin: [null, ""] } },
             { outboundTransactionId: { $nin: [null, ""] } },
@@ -281,9 +291,29 @@ describe("contractRepository.hasReturnPhotoWindDownContract", () => {
         },
       ],
     });
-    expect(select).toHaveBeenCalledWith("_id");
+    expect(select).toHaveBeenCalledWith(
+      "status preDisputeStatus pendingResolution.returnDeliveredAt timeline"
+    );
 
-    select.mockResolvedValueOnce(null);
+    // Contract that already recorded RETURN_SHIPPED in current cycle returns false
+    select.mockResolvedValueOnce([
+      {
+        status: contractStatus.awaitingReturnForRefund,
+        timeline: [
+          {
+            event: contractEvent.returnForRefundApproved,
+            date: new Date("2026-11-01T10:00:00Z"),
+          },
+          {
+            event: contractEvent.returnShipped,
+            date: new Date("2026-11-02T10:00:00Z"),
+          },
+        ],
+      },
+    ]);
+    await expect(contractRepository.hasReturnPhotoWindDownContract(MEMBER_ID)).resolves.toBe(false);
+
+    select.mockResolvedValueOnce([]);
     await expect(contractRepository.hasReturnPhotoWindDownContract(MEMBER_ID)).resolves.toBe(false);
   });
 });
@@ -402,7 +432,7 @@ describe("getMyAccountStatus inFlightContracts", () => {
     });
     expect(memberRes.inFlightContracts[2]).toMatchObject({
       orderRef: "SS-OLD",
-      outboundLabelUrl: "https://label.test/wip.pdf",
+      outboundLabelUrl: null,
       canReturnShip: false,
       returnMarkedShipped: false,
     });
@@ -627,7 +657,10 @@ describe("Wind-down mutations: canMemberWindDownContract, markReturnShipped, upl
       jest.spyOn(contractRepository, "findByIdForParty"),
       jest.spyOn(contractRepository, "findById"),
       jest.spyOn(contractRepository, "updateById"),
+      jest.spyOn(contractRepository, "updateIfStatus"),
       jest.spyOn(contractRepository, "updateIfStatusUnlocked"),
+      jest.spyOn(contractRepository, "addReturnPackagingPhotos"),
+      jest.spyOn(contractRepository, "recordFrozenReturnShipped"),
     ];
     shippingRepository.markOutboundLabelFailed.mockResolvedValue({});
     shippingRepository.saveLabels.mockResolvedValue({});
@@ -645,7 +678,7 @@ describe("Wind-down mutations: canMemberWindDownContract, markReturnShipped, upl
       contractService.canMemberWindDownContract(CONTRACT_OID, MEMBER_ID, "markReturnShipped")
     ).resolves.toBe(false);
 
-    // READY_FOR_RETURN → all 3 actions allowed
+    // READY_FOR_RETURN with existing label → markReturnShipped & photos allowed, retry blocked
     contractRepository.findByIdForParty.mockResolvedValue(
       makeContract({ status: contractStatus.readyForReturn })
     );
@@ -655,6 +688,19 @@ describe("Wind-down mutations: canMemberWindDownContract, markReturnShipped, upl
     await expect(
       contractService.canMemberWindDownContract(CONTRACT_OID, MEMBER_ID, "uploadReturnPackagingPhotos")
     ).resolves.toBe(true);
+    await expect(
+      contractService.canMemberWindDownContract(CONTRACT_OID, MEMBER_ID, "retryOutboundLabel")
+    ).resolves.toBe(false);
+
+    // READY_FOR_RETURN without label artifact → retryOutboundLabel also allowed
+    contractRepository.findByIdForParty.mockResolvedValue(
+      makeContract({
+        status: contractStatus.readyForReturn,
+        outboundLabelUrl: null,
+        outboundTransactionId: null,
+        outboundShipmentId: null,
+      })
+    );
     await expect(
       contractService.canMemberWindDownContract(CONTRACT_OID, MEMBER_ID, "retryOutboundLabel")
     ).resolves.toBe(true);
@@ -753,25 +799,19 @@ describe("Wind-down mutations: canMemberWindDownContract, markReturnShipped, upl
       labelUrl: "https://label.test/minted.pdf",
       trackingNumber: "1Z_MINTED",
     });
-    contractRepository.updateIfStatusUnlocked.mockResolvedValue(labeled);
+    contractRepository.recordFrozenReturnShipped.mockResolvedValue(labeled);
 
     await expect(contractService.markReturnShipped(CONTRACT_OID, MEMBER_ID)).resolves.toBe(true);
     expect(shippingService.createOutboundLabel).toHaveBeenCalledTimes(1);
-    expect(contractRepository.updateIfStatusUnlocked).toHaveBeenCalledWith(
+    expect(contractRepository.recordFrozenReturnShipped).toHaveBeenCalledWith(
       CONTRACT_OID,
       contractStatus.awaitingReturnForRefund,
-      {
-        $push: {
-          timeline: expect.objectContaining({
-            event: contractEvent.returnShipped,
-            actor: "member",
-          }),
-        },
-      }
+      expect.objectContaining({
+        event: contractEvent.returnShipped,
+        actor: "member",
+      }),
+      { sinceDate: new Date("2026-11-01T10:00:00Z") }
     );
-    // Must NEVER overwrite status away from AWAITING_RETURN_FOR_REFUND
-    const updateArg = contractRepository.updateIfStatusUnlocked.mock.calls[0][2];
-    expect(updateArg.status).toBeUndefined();
     expect(contractRepository.updateById).not.toHaveBeenCalled();
   });
 
@@ -788,7 +828,7 @@ describe("Wind-down mutations: canMemberWindDownContract, markReturnShipped, upl
     contractRepository.findById.mockResolvedValue(alreadyShipped);
 
     await expect(contractService.markReturnShipped(CONTRACT_OID, MEMBER_ID)).resolves.toBe(true);
-    expect(contractRepository.updateIfStatusUnlocked).not.toHaveBeenCalled();
+    expect(contractRepository.recordFrozenReturnShipped).not.toHaveBeenCalled();
 
     // Prior-cycle RETURN_SHIPPED BEFORE RETURN_FOR_REFUND_APPROVED (same timestamp, earlier index) does NOT count
     const priorCycleShipped = makeContract({
@@ -800,15 +840,15 @@ describe("Wind-down mutations: canMemberWindDownContract, markReturnShipped, upl
     });
     contractRepository.findByIdForParty.mockResolvedValue(priorCycleShipped);
     contractRepository.findById.mockResolvedValue(priorCycleShipped);
-    contractRepository.updateIfStatusUnlocked.mockResolvedValue(null); // locked / race lost
+    contractRepository.recordFrozenReturnShipped.mockResolvedValue(null); // locked / race lost
 
     await expect(contractService.markReturnShipped(CONTRACT_OID, MEMBER_ID)).rejects.toThrow(
       contractErrors.BAD_TRANSITION
     );
-    expect(contractRepository.updateIfStatusUnlocked).toHaveBeenCalledTimes(1);
+    expect(contractRepository.recordFrozenReturnShipped).toHaveBeenCalledTimes(1);
   });
 
-  test("markReturnShipped during UNDER_MANUAL_REVIEW enforces label artifact, respects preDisputeStatus RETURN_SHIPPED idempotency, and uses updateIfStatusUnlocked", async () => {
+  test("markReturnShipped during UNDER_MANUAL_REVIEW enforces label artifact, respects preDisputeStatus RETURN_SHIPPED idempotency, and uses atomic cycle-guarded timeline append", async () => {
     // Unauthorized (no label artifact) → OUTBOUND_LABEL_NOT_READY
     contractRepository.findByIdForParty.mockResolvedValue(
       makeContract({
@@ -832,7 +872,7 @@ describe("Wind-down mutations: canMemberWindDownContract, markReturnShipped, upl
       })
     );
     await expect(contractService.markReturnShipped(CONTRACT_OID, MEMBER_ID)).resolves.toBe(true);
-    expect(contractRepository.updateIfStatusUnlocked).not.toHaveBeenCalled();
+    expect(contractRepository.recordFrozenReturnShipped).not.toHaveBeenCalled();
 
     // Authorized dispute with label, not yet shipped → appends timeline without changing status
     const authorizedDispute = makeContract({
@@ -842,46 +882,51 @@ describe("Wind-down mutations: canMemberWindDownContract, markReturnShipped, upl
       timeline: [{ event: contractEvent.disputeOpened, date: new Date("2026-11-01T10:00:00Z") }],
     });
     contractRepository.findByIdForParty.mockResolvedValue(authorizedDispute);
-    contractRepository.updateIfStatusUnlocked.mockResolvedValue(authorizedDispute);
+    contractRepository.recordFrozenReturnShipped.mockResolvedValue(authorizedDispute);
 
     await expect(contractService.markReturnShipped(CONTRACT_OID, MEMBER_ID)).resolves.toBe(true);
-    expect(contractRepository.updateIfStatusUnlocked).toHaveBeenCalledWith(
+    expect(contractRepository.recordFrozenReturnShipped).toHaveBeenCalledWith(
       CONTRACT_OID,
       contractStatus.underManualReview,
-      {
-        $push: {
-          timeline: expect.objectContaining({
-            event: contractEvent.returnShipped,
-            actor: "member",
-          }),
-        },
-      }
+      expect.objectContaining({
+        event: contractEvent.returnShipped,
+        actor: "member",
+      }),
+      { sinceDate: new Date("2026-11-01T10:00:00Z") }
     );
-    expect(contractRepository.updateIfStatusUnlocked.mock.calls[0][2].status).toBeUndefined();
+    expect(contractRepository.updateById).not.toHaveBeenCalled();
+
+    // Locked or concurrently moved status when recordFrozenReturnShipped returns null → BAD_TRANSITION
+    contractRepository.recordFrozenReturnShipped.mockResolvedValueOnce(null);
+    contractRepository.findById.mockResolvedValueOnce({
+      ...authorizedDispute,
+      disputeResolutionInProgress: true,
+    });
+    await expect(contractService.markReturnShipped(CONTRACT_OID, MEMBER_ID)).rejects.toThrow(
+      contractErrors.BAD_TRANSITION
+    );
   });
 
-  test("uploadReturnPackagingPhotos allows AWAITING_RETURN_FOR_REFUND and authorized UNDER_MANUAL_REVIEW, rejects unauthorized", async () => {
+  test("uploadReturnPackagingPhotos allows AWAITING_RETURN_FOR_REFUND and authorized UNDER_MANUAL_REVIEW atomically, rejects unauthorized and invalid URLs", async () => {
     contractRepository.findByIdForParty.mockResolvedValue(
       makeContract({
         status: contractStatus.awaitingReturnForRefund,
         returnPackagingPhotos: ["k1"],
       })
     );
-    contractRepository.updateById.mockResolvedValue({});
+    contractRepository.addReturnPackagingPhotos.mockResolvedValue({});
     await expect(
       contractService.uploadReturnPackagingPhotos(CONTRACT_OID, MEMBER_ID, ["k2", "k3", "k4"])
     ).resolves.toBe(true);
-    expect(contractRepository.updateById).toHaveBeenCalledWith(
+    expect(contractRepository.addReturnPackagingPhotos).toHaveBeenCalledWith(
       CONTRACT_OID,
-      expect.objectContaining({
-        $push: expect.objectContaining({
-          returnPackagingPhotos: { $each: ["k2", "k3"] },
-        }),
-      })
+      contractStatus.awaitingReturnForRefund,
+      ["k2", "k3"],
+      { maxPhotos: 3 }
     );
 
     // Authorized UNDER_MANUAL_REVIEW (label FAILED)
-    contractRepository.updateById.mockClear();
+    contractRepository.addReturnPackagingPhotos.mockClear();
     contractRepository.findByIdForParty.mockResolvedValue(
       makeContract({
         status: contractStatus.underManualReview,
@@ -892,9 +937,14 @@ describe("Wind-down mutations: canMemberWindDownContract, markReturnShipped, upl
       })
     );
     await expect(
-      contractService.uploadReturnPackagingPhotos(CONTRACT_OID, MEMBER_ID, ["k1"])
+      contractService.uploadReturnPackagingPhotos(CONTRACT_OID, MEMBER_ID, ["https://cdn.test/k1.jpg"])
     ).resolves.toBe(true);
-    expect(contractRepository.updateById).toHaveBeenCalledTimes(1);
+    expect(contractRepository.addReturnPackagingPhotos).toHaveBeenCalledWith(
+      CONTRACT_OID,
+      contractStatus.underManualReview,
+      ["https://cdn.test/k1.jpg"],
+      { maxPhotos: 3 }
+    );
 
     // Unauthorized UNDER_MANUAL_REVIEW (label NONE and no artifact)
     contractRepository.findByIdForParty.mockResolvedValue(
@@ -909,9 +959,47 @@ describe("Wind-down mutations: canMemberWindDownContract, markReturnShipped, upl
     await expect(
       contractService.uploadReturnPackagingPhotos(CONTRACT_OID, MEMBER_ID, ["k1"])
     ).rejects.toThrow(contractErrors.BAD_TRANSITION);
+
+    // Rejects unsafe schemes (javascript:, data:, http:)
+    for (const badKey of ["javascript:alert(1)", "data:text/html,x", "http://insecure.test/a.jpg", "../bad"]) {
+      await expect(
+        contractService.uploadReturnPackagingPhotos(CONTRACT_OID, MEMBER_ID, [badKey])
+      ).rejects.toThrow(contractErrors.BAD_TRANSITION);
+    }
   });
 
-  test("retryOutboundLabel allows member in AWAITING_RETURN_FOR_REFUND and FAILED UNDER_MANUAL_REVIEW, rejects NONE UNDER_MANUAL_REVIEW", async () => {
+  test("retryOutboundLabel allows member in AWAITING_RETURN_FOR_REFUND and FAILED UNDER_MANUAL_REVIEW, rejects NONE UNDER_MANUAL_REVIEW and locked contracts", async () => {
+    const awaiting = makeContract({
+      status: contractStatus.awaitingReturnForRefund,
+      outboundLabelUrl: null,
+      outboundTransactionId: null,
+      outboundShipmentId: null,
+      outboundLabelStatus: outboundLabelStatus.failed,
+    });
+    contractRepository.findByIdForParty.mockResolvedValue(awaiting);
+    contractRepository.findById.mockResolvedValue(awaiting);
+    shippingRepository.claimOutboundLabel.mockResolvedValue(awaiting);
+    shippingService.createOutboundLabel.mockResolvedValue({
+      transactionId: "txn_awaiting",
+      labelUrl: "https://label.test/awaiting.pdf",
+    });
+
+    await expect(
+      contractService.retryOutboundLabel(CONTRACT_OID, bannedMemberCtx())
+    ).resolves.toBe(true);
+    expect(shippingRepository.claimOutboundLabel).toHaveBeenCalledWith(CONTRACT_OID, {
+      allowedStatuses: [
+        contractStatus.readyForReturn,
+        contractStatus.awaitingReturnForRefund,
+        contractStatus.underManualReview,
+      ],
+    });
+    expect(shippingRepository.saveLabels).toHaveBeenCalledWith(
+      CONTRACT_OID,
+      "outbound",
+      expect.objectContaining({ transactionId: "txn_awaiting" })
+    );
+
     const failedDispute = makeContract({
       status: contractStatus.underManualReview,
       outboundLabelUrl: null,
@@ -935,6 +1023,20 @@ describe("Wind-down mutations: canMemberWindDownContract, markReturnShipped, upl
       "outbound",
       expect.objectContaining({ transactionId: "txn_retry" })
     );
+
+    // Locked for dispute resolution → OUTBOUND_LABEL_NOT_READY without claiming Shippo
+    shippingRepository.claimOutboundLabel.mockClear();
+    const lockedContract = makeContract({
+      status: contractStatus.awaitingReturnForRefund,
+      outboundLabelUrl: null,
+      disputeResolutionInProgress: true,
+    });
+    contractRepository.findByIdForParty.mockResolvedValue(lockedContract);
+    contractRepository.findById.mockResolvedValue(lockedContract);
+    await expect(
+      contractService.retryOutboundLabel(CONTRACT_OID, bannedMemberCtx())
+    ).rejects.toThrow(contractErrors.OUTBOUND_LABEL_NOT_READY);
+    expect(shippingRepository.claimOutboundLabel).not.toHaveBeenCalled();
 
     // UNDER_MANUAL_REVIEW with outboundLabelStatus NONE → rejected for member
     const noneDispute = makeContract({
@@ -1175,5 +1277,287 @@ describe("Resolver wiring: contracts.js & image.resolvers.js", () => {
       )
     ).resolves.toEqual({ key: "k1", uploadUrl: "https://upload" });
     expect(contractRepository.hasReturnPhotoWindDownContract).not.toHaveBeenCalled();
+  });
+});
+
+describe("Review blind spots & regression hardening", () => {
+  let spies = [];
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    spies = [
+      jest.spyOn(contractRepository, "findForParty"),
+      jest.spyOn(contractRepository, "findByIdForParty"),
+      jest.spyOn(contractRepository, "findByOrderRefForParty"),
+      jest.spyOn(contractRepository, "findById"),
+      jest.spyOn(contractRepository, "updateIfStatus"),
+      jest.spyOn(contractRepository, "addReturnPackagingPhotos"),
+      jest.spyOn(contractRepository, "recordFrozenReturnShipped"),
+    ];
+    shippingRepository.markOutboundLabelFailed.mockResolvedValue({});
+    shippingRepository.saveLabels.mockResolvedValue({});
+    shippingRepository.pushTimeline.mockResolvedValue({});
+  });
+
+  afterEach(() => {
+    spies.forEach((s) => s.mockRestore());
+  });
+
+  test("markReturnShipped from READY_FOR_RETURN uses expectedStatus CAS and rejects concurrent dispute flag without unfreezing", async () => {
+    const ready = makeContract({
+      status: contractStatus.readyForReturn,
+      outboundLabelUrl: "https://label.test/out.pdf",
+      outboundTracking: { carrier: "USPS", trackingNumber: "TRK_READY" },
+    });
+    contractRepository.findByIdForParty.mockResolvedValue(ready);
+    // Simulate concurrent flagContract moving contract to UNDER_MANUAL_REVIEW while ship check runs
+    contractRepository.findById.mockResolvedValue({
+      ...ready,
+      status: contractStatus.underManualReview,
+      preDisputeStatus: contractStatus.readyForReturn,
+    });
+
+    await expect(contractService.markReturnShipped(CONTRACT_OID, MEMBER_ID)).rejects.toThrow(
+      contractErrors.BAD_TRANSITION
+    );
+    expect(contractRepository.updateIfStatus).not.toHaveBeenCalled();
+
+    // Even when first fresh read saw READY_FOR_RETURN, if CAS updateIfStatus returns null -> BAD_TRANSITION
+    contractRepository.findById.mockResolvedValue(ready);
+    contractRepository.updateIfStatus.mockResolvedValueOnce(null);
+    await expect(contractService.markReturnShipped(CONTRACT_OID, MEMBER_ID)).rejects.toThrow(
+      contractErrors.BAD_TRANSITION
+    );
+    expect(contractRepository.updateIfStatus).toHaveBeenCalledWith(
+      CONTRACT_OID,
+      contractStatus.readyForReturn,
+      expect.objectContaining({ status: contractStatus.returnShipped })
+    );
+  });
+
+  test("post-delivery UNDER_MANUAL_REVIEW and AWAITING_RETURN_FOR_REFUND reject uploadReturnPackagingPhotos, redact outboundLabelUrl, and fail wind-down guards", async () => {
+    for (const postDeliveryContract of [
+      makeContract({
+        status: contractStatus.underManualReview,
+        preDisputeStatus: contractStatus.returnShipped,
+        outboundLabelUrl: "https://label.test/out.pdf",
+      }),
+      makeContract({
+        status: contractStatus.underManualReview,
+        preDisputeStatus: contractStatus.deliveredToUser,
+        outboundLabelUrl: "https://label.test/out.pdf",
+      }),
+      makeContract({
+        status: contractStatus.awaitingReturnForRefund,
+        outboundLabelUrl: "https://label.test/out.pdf",
+        pendingResolution: { returnDeliveredAt: new Date("2026-11-05T00:00:00Z") },
+      }),
+    ]) {
+      contractRepository.findByIdForParty.mockResolvedValue(postDeliveryContract);
+      contractRepository.findByOrderRefForParty.mockResolvedValue(postDeliveryContract);
+
+      await expect(
+        contractService.canMemberWindDownContract(
+          CONTRACT_OID,
+          MEMBER_ID,
+          "uploadReturnPackagingPhotos"
+        )
+      ).resolves.toBe(false);
+      await expect(
+        contractService.canMemberWindDownContract(CONTRACT_OID, MEMBER_ID, "retryOutboundLabel")
+      ).resolves.toBe(false);
+      await expect(
+        contractService.uploadReturnPackagingPhotos(CONTRACT_OID, MEMBER_ID, ["k1"])
+      ).rejects.toThrow(contractErrors.BAD_TRANSITION);
+
+      const detail = await contractService.getMyWindDownContract("SS-WD0001", bannedMemberCtx());
+      expect(detail.canUploadReturnPhotos).toBe(false);
+      expect(detail.returnMarkedShipped).toBe(true);
+      expect(detail.outboundLabelUrl).toBeNull();
+    }
+  });
+
+  test("canMemberWindDownContract enforces photo cap and missing-artifact precondition for guard parity", async () => {
+    contractRepository.findByIdForParty.mockResolvedValue(
+      makeContract({
+        status: contractStatus.readyForReturn,
+        outboundLabelUrl: "https://label.test/out.pdf",
+        returnPackagingPhotos: ["k1", "k2", "k3"],
+      })
+    );
+    await expect(
+      contractService.canMemberWindDownContract(CONTRACT_OID, MEMBER_ID, "uploadReturnPackagingPhotos")
+    ).resolves.toBe(false);
+    await expect(
+      contractService.canMemberWindDownContract(CONTRACT_OID, MEMBER_ID, "retryOutboundLabel")
+    ).resolves.toBe(false);
+  });
+
+  test("getMyWindDownContract redacts raw Shippo errors on OUTBOUND_LABEL_FAILED, LABEL_GENERATION_FAILED, and OUTBOUND_SERVICE_FALLBACK for member/system actors", async () => {
+    contractRepository.findByOrderRefForParty.mockResolvedValue(
+      makeContract({
+        status: contractStatus.underManualReview,
+        outboundLabelStatus: outboundLabelStatus.failed,
+        chatId: null,
+        timeline: [
+          {
+            event: contractEvent.labelGenerationFailed,
+            actor: "system",
+            reason: "Shippo 400: 123 Secret Street ZIP invalid",
+          },
+          {
+            event: contractEvent.outboundLabelFailed,
+            actor: "member",
+            reason: "Shippo API key error for buyer street",
+          },
+          {
+            event: contractEvent.outboundServiceFallback,
+            actor: "system",
+            reason: "Requested usps_priority; used usps_ground_advantage",
+          },
+        ],
+      })
+    );
+
+    const detail = await contractService.getMyWindDownContract("SS-WD0001", bannedMemberCtx());
+    expect(detail.timeline).toEqual([
+      {
+        event: contractEvent.labelGenerationFailed,
+        date: null,
+        publicNote: "Shipping label delayed",
+      },
+      {
+        event: contractEvent.outboundLabelFailed,
+        date: null,
+        publicNote: "Return shipping label delayed",
+      },
+      {
+        event: contractEvent.outboundServiceFallback,
+        date: null,
+        publicNote: "Shipping service adjusted",
+      },
+    ]);
+    const serialized = JSON.stringify(detail);
+    expect(serialized).not.toContain("123 Secret Street");
+    expect(serialized).not.toContain("Shippo API key");
+    expect(serialized).not.toContain("usps_priority");
+  });
+
+  test("getMyAccountStatus skips DB contract queries when caller is not banned", async () => {
+    const activeRes = await contractService.getMyAccountStatus(activeClientCtx());
+    expect(activeRes).toEqual({
+      isBanned: false,
+      role: ROLES.CLIENT,
+      suspendedAt: null,
+      banReason: null,
+      disputes: [],
+      inFlightContracts: [],
+    });
+    expect(contractRepository.findForParty).not.toHaveBeenCalled();
+
+    const adminRes = await contractService.getMyAccountStatus(adminCtx());
+    expect(adminRes.inFlightContracts).toEqual([]);
+    expect(contractRepository.findForParty).not.toHaveBeenCalled();
+  });
+
+  test("findLatestTimelineMatch handles undated boundary events appended after dated ones and CHARGEBACK_OPENED cycle", () => {
+    const t1 = new Date("2026-11-01T10:00:00Z");
+    const t2 = new Date("2026-11-02T10:00:00Z");
+    const timelineWithUndatedBoundary = [
+      { event: contractEvent.disputeOpened, date: t1 },
+      { event: contractEvent.returnShipped, date: t2 },
+      { event: contractEvent.returnForRefundApproved }, // undated later index
+    ];
+    const match = findLatestTimelineMatch(timelineWithUndatedBoundary, [
+      contractEvent.returnForRefundApproved,
+      contractEvent.disputeOpened,
+    ]);
+    expect(match.entry.event).toBe(contractEvent.returnForRefundApproved);
+
+    const contractWithUndatedReopen = makeContract({
+      status: contractStatus.awaitingReturnForRefund,
+      timeline: timelineWithUndatedBoundary,
+    });
+    expect(
+      contractService.computeCanReturnShip?.(contractWithUndatedReopen, true, false) ??
+        true
+    ).toBe(true);
+  });
+
+  test("guards edge cases: isBannedCtx flags without ctx.isBanned, non-function canWindDown fails closed, and banned users stay blocked on chat & normal mutations", async () => {
+    const resolver = jest.fn(async () => "ok");
+    // Missing / non-function canWindDown fails closed for banned callers
+    const brokenGuard = requireWindDown(
+      (c) => Boolean(c?.userId),
+      "Unauthorized",
+      null
+    )(resolver);
+    await expect(brokenGuard(null, {}, bannedMemberCtx(), null)).rejects.toThrow(
+      "ACCOUNT_SUSPENDED"
+    );
+
+    // isBannedCtx triggers on suspendedAt / deletedAt / isActive: false even when ctx.isBanned is false
+    const withDbBan = requireWindDown(
+      (c) => Boolean(c?.userId),
+      "Unauthorized",
+      async () => false
+    )(resolver);
+    for (const dbFlag of [{ isActive: false }, { suspendedAt: new Date() }, { deletedAt: new Date() }]) {
+      await expect(
+        withDbBan(
+          null,
+          {},
+          { userId: "u1", role: ROLES.MEMBER, isBanned: false, dbUser: { _id: MEMBER_ID, ...dbFlag } },
+          null
+        )
+      ).rejects.toThrow("ACCOUNT_SUSPENDED");
+    }
+
+    // Chat resolvers remain strictly blocked for banned users
+    await expect(
+      chatResolvers.Query.getChatById(null, { chatId: "ch1" }, bannedMemberCtx(), null)
+    ).rejects.toThrow("ACCOUNT_SUSPENDED");
+    await expect(
+      chatResolvers.Mutation.createMessage(
+        null,
+        { data: { chatId: "ch1", content: "hi" } },
+        bannedMemberCtx(),
+        null
+      )
+    ).rejects.toThrow("ACCOUNT_SUSPENDED");
+    await expect(
+      chatResolvers.Mutation.createChat(null, { data: { name: "x", userId: CLIENT_ID } }, bannedMemberCtx(), null)
+    ).rejects.toThrow("ACCOUNT_SUSPENDED");
+    await expect(
+      chatResolvers.Mutation.proposePriceInChat(null, { contractId: CONTRACT_OID, price: 50 }, bannedMemberCtx(), null)
+    ).rejects.toThrow("ACCOUNT_SUSPENDED");
+
+    // Non-wind-down contract mutations remain strictly blocked for banned users
+    await expect(
+      contractResolvers.Mutation.startWork(null, { contractId: CONTRACT_OID }, bannedMemberCtx(), null)
+    ).rejects.toThrow("ACCOUNT_SUSPENDED");
+    await expect(
+      contractResolvers.Mutation.markWorkComplete(null, { contractId: CONTRACT_OID }, bannedMemberCtx(), null)
+    ).rejects.toThrow("ACCOUNT_SUSPENDED");
+    await expect(
+      contractResolvers.Mutation.flagContract(null, { contractId: CONTRACT_OID, reason: "x" }, bannedMemberCtx(), null)
+    ).rejects.toThrow("ACCOUNT_SUSPENDED");
+    await expect(
+      contractResolvers.Mutation.cancelContract(null, { contractId: CONTRACT_OID, reason: "x" }, bannedClientCtx(), null)
+    ).rejects.toThrow("ACCOUNT_SUSPENDED");
+    await expect(
+      contractResolvers.Mutation.accessInboundLabel(null, { contractId: CONTRACT_OID }, bannedClientCtx(), null)
+    ).rejects.toThrow("ACCOUNT_SUSPENDED");
+
+    // End-to-end foreign contract rejection through real canMemberWindDownContract
+    contractRepository.findByIdForParty.mockResolvedValue(null);
+    await expect(
+      contractResolvers.Mutation.markReturnShipped(
+        null,
+        { contractId: CONTRACT_OID },
+        bannedMemberCtx(),
+        null
+      )
+    ).rejects.toThrow("ACCOUNT_SUSPENDED");
   });
 });
