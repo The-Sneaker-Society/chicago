@@ -41,32 +41,56 @@ const guardActive = (predicate, message) => (resolver) =>
     return resolver(parent, args, ctx, info);
   };
 
+/**
+ * Pure wind-down guard factory: enforces `predicate(ctx)` for all callers,
+ * allows active callers straight through, and lets suspended callers through
+ * only when `await canWindDown(args, ctx)` returns truthy.
+ */
+export const requireWindDown = (predicate, message, canWindDown) => (resolver) =>
+  async (parent, args, ctx, info) => {
+    if (!predicate(ctx)) {
+      throw new ForbiddenError(message);
+    }
+    if (isBannedCtx(ctx)) {
+      const allowed =
+        typeof canWindDown === "function" ? await canWindDown(args, ctx) : false;
+      if (!allowed) {
+        throw new ForbiddenError(ACCOUNT_SUSPENDED_MESSAGE);
+      }
+    }
+    return resolver(parent, args, ctx, info);
+  };
+
+const isAuthCtx = (ctx) => Boolean(ctx?.userId && ctx?.role);
+const isMemberCtx = (ctx) => ctx?.role === ROLES.MEMBER && Boolean(ctx?.dbUser);
+const isClientCtx = (ctx) => ctx?.role === ROLES.CLIENT && Boolean(ctx?.dbUser);
+
+const UNAUTHORIZED_MESSAGE = "Unauthorized";
+const MEMBER_ONLY_MESSAGE = "Only authenticated members can perform this action.";
+const CLIENT_ONLY_MESSAGE = "Only authenticated clients can perform this action.";
+
 /** Any authenticated, non-suspended user (Clerk userId + role resolved in context). */
-export const requireAuth = guardActive(
-  (ctx) => Boolean(ctx?.userId && ctx?.role),
-  "Unauthorized"
-);
+export const requireAuth = guardActive(isAuthCtx, UNAUTHORIZED_MESSAGE);
 
 /**
  * Any authenticated user INCLUDING suspended ones — for read-only flows a
  * banned account must still reach (e.g. viewing its own suspension state).
  */
-export const requireAuthAllowBanned = guard(
-  (ctx) => Boolean(ctx?.userId && ctx?.role),
-  "Unauthorized"
-);
+export const requireAuthAllowBanned = guard(isAuthCtx, UNAUTHORIZED_MESSAGE);
+
+/** Authenticated user, with suspended accounts gated by `canWindDown(args, ctx)`. */
+export const requireAuthWindDown = (canWindDown) =>
+  requireWindDown(isAuthCtx, UNAUTHORIZED_MESSAGE, canWindDown);
 
 /** Authenticated, non-suspended AND role === "member" with a provisioned Member row. */
-export const requireMember = guardActive(
-  (ctx) => ctx?.role === ROLES.MEMBER && Boolean(ctx?.dbUser),
-  "Only authenticated members can perform this action."
-);
+export const requireMember = guardActive(isMemberCtx, MEMBER_ONLY_MESSAGE);
+
+/** Authenticated member, with suspended members gated by `canWindDown(args, ctx)`. */
+export const requireMemberWindDown = (canWindDown) =>
+  requireWindDown(isMemberCtx, MEMBER_ONLY_MESSAGE, canWindDown);
 
 /** Authenticated, non-suspended AND role === "client" with a provisioned User row. */
-export const requireClient = guardActive(
-  (ctx) => ctx?.role === ROLES.CLIENT && Boolean(ctx?.dbUser),
-  "Only authenticated clients can perform this action."
-);
+export const requireClient = guardActive(isClientCtx, CLIENT_ONLY_MESSAGE);
 
 /**
  * Authenticated AND role === "admin". Admins are staff with no db row,

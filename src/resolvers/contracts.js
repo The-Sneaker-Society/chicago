@@ -5,10 +5,13 @@ import { ledgerErrors } from "../member-ledger/member-ledger.constants.js";
 import { moderationService } from "../moderation/moderation.service.js";
 import { moderationErrors } from "../moderation/moderation.constants.js";
 import {
+  ROLES,
   requireAuth,
   requireAuthAllowBanned,
+  requireAuthWindDown,
   requireClient,
   requireMember,
+  requireMemberWindDown,
   requireAdmin,
 } from "../auth/guards.js";
 
@@ -167,6 +170,16 @@ const Query = {
   myDisputeView: requireAuthAllowBanned(async (parent, args, ctx) => {
     try {
       return await contractService.getMyDisputeView(args.orderRef, ctx);
+    } catch (e) {
+      if (e.message === contractErrors.CONTRACT_NOT_FOUND) {
+        throw new UserInputError("Contract not found");
+      }
+      throw new Error(e.message || e);
+    }
+  }),
+  myWindDownContract: requireAuthAllowBanned(async (parent, args, ctx) => {
+    try {
+      return await contractService.getMyWindDownContract(args.orderRef, ctx);
     } catch (e) {
       if (e.message === contractErrors.CONTRACT_NOT_FOUND) {
         throw new UserInputError("Contract not found");
@@ -429,7 +442,13 @@ const Mutation = {
       throw new Error(e);
     }
   }),
-  markReturnShipped: requireMember(async (parent, args, ctx, info) => {
+  markReturnShipped: requireMemberWindDown((args, ctx) =>
+    contractService.canMemberWindDownContract(
+      args.contractId,
+      ctx.dbUser?._id,
+      "markReturnShipped"
+    )
+  )(async (parent, args, ctx, info) => {
     try {
       const { contractId } = args;
       return await contractService.markReturnShipped(contractId, ctx.dbUser?._id);
@@ -456,7 +475,14 @@ const Mutation = {
       throw new Error(e);
     }
   }),
-  retryOutboundLabel: requireAuth(async (parent, args, ctx, info) => {
+  retryOutboundLabel: requireAuthWindDown((args, ctx) =>
+    ctx?.role === ROLES.MEMBER &&
+    contractService.canMemberWindDownContract(
+      args.contractId,
+      ctx.dbUser?._id,
+      "retryOutboundLabel"
+    )
+  )(async (parent, args, ctx, info) => {
     try {
       return await contractService.retryOutboundLabel(args.contractId, ctx);
     } catch (e) {
@@ -499,14 +525,21 @@ const Mutation = {
       throw new Error(e.message || e);
     }
   }),
-  uploadReturnPackagingPhotos: requireMember(async (parent, args, ctx, info) => {
+  uploadReturnPackagingPhotos: requireMemberWindDown((args, ctx) =>
+    contractService.canMemberWindDownContract(
+      args.contractId,
+      ctx.dbUser?._id,
+      "uploadReturnPackagingPhotos"
+    )
+  )(async (parent, args, ctx, info) => {
     try {
       const { contractId, keys } = args;
       return await contractService.uploadReturnPackagingPhotos(
         contractId,
         ctx.dbUser?._id,
         keys || []
-      );    } catch (e) {
+      );
+    } catch (e) {
       if (e.message === contractErrors.CONTRACT_NOT_FOUND) {
         throw new Error("Contract not found");
       }

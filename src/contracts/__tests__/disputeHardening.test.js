@@ -864,6 +864,7 @@ describe("Suspended account & read-only user dispute views", () => {
       suspendedAt: null,
       banReason: null,
       disputes: [],
+      inFlightContracts: [],
     });
   });
 

@@ -555,15 +555,15 @@ describe("Escrow & Dispute (plan-escrow-dispute.md §1–4, §6)", () => {
       const contract = ready();
       contractRepository.findByIdForParty.mockResolvedValue(contract);
       contractRepository.findById.mockResolvedValue(contract);
-      contractRepository.updateById.mockResolvedValue({
+      contractRepository.updateIfStatus.mockResolvedValue({
         ...contract,
         status: contractStatus.returnShipped,
       });
       await expect(contractService.markReturnShipped("c1", MEMBER)).resolves.toBe(true);
-      expect(contractRepository.updateById).toHaveBeenCalledWith(
+      expect(contractRepository.updateIfStatus).toHaveBeenCalledWith(
         "c1",
-        expect.objectContaining({ status: contractStatus.returnShipped }),
-        expect.any(Object)
+        contractStatus.readyForReturn,
+        expect.objectContaining({ status: contractStatus.returnShipped })
       );
     });
 
@@ -586,16 +586,17 @@ describe("Escrow & Dispute (plan-escrow-dispute.md §1–4, §6)", () => {
       contractRepository.findByIdForParty.mockResolvedValue(
         ready({ returnPackagingPhotos: ["k1", "k2"] })
       );
+      contractRepository.addReturnPackagingPhotos.mockResolvedValue(
+        ready({ returnPackagingPhotos: ["k1", "k2", "k3"] })
+      );
       await expect(
         contractService.uploadReturnPackagingPhotos("c1", MEMBER, ["k3", "k4", "k5"])
       ).resolves.toBe(true);
-      expect(contractRepository.updateById).toHaveBeenCalledWith(
+      expect(contractRepository.addReturnPackagingPhotos).toHaveBeenCalledWith(
         "c1",
-        expect.objectContaining({
-          $push: expect.objectContaining({
-            returnPackagingPhotos: { $each: ["k3"] },
-          }),
-        })
+        contractStatus.readyForReturn,
+        ["k3"],
+        { maxPhotos: 3 }
       );
     });
 

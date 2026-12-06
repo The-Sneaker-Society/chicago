@@ -99,6 +99,20 @@ export const disputableStatuses = Object.freeze([
   contractStatus.deliveredToUser,
 ]);
 
+// Post-payment / in-flight statuses surfaced in the banned-account wind-down
+// flow so suspended parties can track custody and finish authorized returns.
+export const IN_FLIGHT_WIND_DOWN_STATUSES = Object.freeze([
+  contractStatus.readyToShip,
+  contractStatus.inboundShipped,
+  contractStatus.arrivedAtMember,
+  contractStatus.workInProgress,
+  contractStatus.readyForReturn,
+  contractStatus.returnShipped,
+  contractStatus.deliveredToUser,
+  contractStatus.underManualReview,
+  contractStatus.awaitingReturnForRefund,
+]);
+
 // ─── Payout Statuses ─────────────────────────────────────────
 export const payoutStatus = Object.freeze({
   pending: "pending",
