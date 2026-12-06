@@ -182,6 +182,7 @@ export const memberService = {
     const matchStage = {
       isActive: true,
       deletedAt: null,
+      suspendedAt: null,
       ...(excludeIds.length > 0 && { _id: { $nin: excludeIds } }),
     };
 
@@ -231,6 +232,7 @@ export const memberService = {
           state: 1,
           isActive: 1,
           subscriptionStatus: 1,
+          contractsDisabled: 1,
         },
       },
     ];
@@ -405,6 +407,11 @@ export const memberService = {
 
     const target = await memberRepository.findById(targetId);
     if (!target) throw new Error("TARGET_MEMBER_NOT_FOUND");
+    // Suspended/inactive members are invisible to the directory; reuse the
+    // not-found code so following can't be used to probe ban status.
+    if (target.isActive === false || target.deletedAt || target.suspendedAt) {
+      throw new Error("TARGET_MEMBER_NOT_FOUND");
+    }
 
     await memberRepository.addFollowerIds(currentMember._id, targetId, "follow");
 
@@ -522,7 +529,7 @@ export const memberService = {
     if (!parent.following?.length) return [];
     return memberRepository.findMembersByIds(
       parent.following,
-      "firstName lastName businessName state isActive subscriptionStatus"
+      "firstName lastName businessName state isActive subscriptionStatus contractsDisabled deletedAt suspendedAt"
     );
   },
 
@@ -530,7 +537,7 @@ export const memberService = {
     if (!parent.followers?.length) return [];
     return memberRepository.findMembersByIds(
       parent.followers,
-      "firstName lastName businessName state isActive subscriptionStatus"
+      "firstName lastName businessName state isActive subscriptionStatus contractsDisabled deletedAt suspendedAt"
     );
   },
 };

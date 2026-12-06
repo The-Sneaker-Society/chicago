@@ -12,7 +12,8 @@ import {
   changeOrderStatus,
   CHANGE_ORDER_ELIGIBLE_STATUSES,
 } from "../contracts/contract.constants.js";
-import { refundContractPayment } from "./stripe.service";
+import { refundContractPayment, cancelMemberSubscriptionImmediately } from "./stripe.service";
+import { memberRepository } from "../members/member.repository.js";
 import { shippingService } from "../shipping/shipping.service.js";
 import { shippingRepository } from "../shipping/shipping.repository.js";
 
@@ -350,6 +351,25 @@ async function handleStripeEvent(event) {
         `[STRIPE HOOK][CANCER] customerId isn't a string for event: ${event.type}`
       );
       return;
+    }
+
+    // Ban guard: a suspended member must never (re)gain a live subscription,
+    // e.g. by checking out from a stale tab or an incomplete sub settling later.
+    // Cancel on arrival instead of activating. Errors propagate for Stripe retry.
+    const subStatus = event.data?.object?.status;
+    const isCancelableSubEvent =
+      event.type === "customer.subscription.created" ||
+      (event.type === "customer.subscription.updated" &&
+        !["canceled", "incomplete_expired"].includes(subStatus));
+    if (isCancelableSubEvent) {
+      const member = await memberRepository.findByStripeCustomerId(customerId);
+      if (member && (member.isActive === false || member.suspendedAt || member.deletedAt)) {
+        console.warn(
+          `[STRIPE HOOK] Banned member ${member._id} subscription event (${event.type}) — canceling immediately`
+        );
+        await cancelMemberSubscriptionImmediately(customerId);
+        return;
+      }
     }
 
     if (customerId) {

@@ -13,6 +13,9 @@ import {
   computeRemainingRefundableCents,
 } from "../stripe/refundAcrossContractPayments.js";
 import { assertTransition } from "./contract.transitions.js";
+// One-directional: moderation.service never imports contract.service.
+import { banAccount } from "../moderation/moderation.service.js";
+import { moderationErrors } from "../moderation/moderation.constants.js";
 import { contractRepository } from "./contract.repository.js";
 import { memberRepository } from "../members/member.repository.js";
 import { userRepository } from "../users/user.repository.js";
@@ -77,6 +80,28 @@ export const generateOrderRef = async () => {
     if (!existing) return candidate;
   }
   throw new Error(contractErrors.ORDER_REF_UNAVAILABLE);
+};
+
+// Dispute rulings contain money movement that has already happened by the time
+// bans run, so a vanished account is logged instead of failing the ruling.
+// Everything else (DB errors) still propagates. `reason` is the admin memo and
+// stays internal; the account only ever sees PUBLIC_SUSPENSION_REASON.
+const applyBan = async (partyId, role, { adminActor, reason } = {}) => {
+  try {
+    return await banAccount({
+      partyId,
+      partyRole: role,
+      adminActor,
+      internalReason: reason,
+      publicReason: PUBLIC_SUSPENSION_REASON,
+    });
+  } catch (err) {
+    if (err?.message === moderationErrors.ACCOUNT_NOT_FOUND) {
+      console.error(`[MODERATION] ban skipped: ${role} ${partyId} not found`);
+      return null;
+    }
+    throw err;
+  }
 };
 
 const EMPTY_STATUS_COUNTS = Object.fromEntries(
@@ -170,6 +195,34 @@ const sanitizeTimelineForParty = (timeline = []) => {
       ? PUBLIC_TIMELINE_NOTES[event] || null
       : entry.reason || null;
     result.push({ event, date, publicNote });
+  }
+  return result;
+};
+
+/**
+ * GraphQL `Contract.timeline` view for non-admin callers. Same redaction rules
+ * as sanitizeTimelineForParty (admin dispute memos → fixed public note, admin
+ * actors and refund figures dropped, internal debt events removed) but keeps
+ * the TimelineEvent shape so existing clients keep working.
+ */
+export const sanitizeTimelineForDisplay = (timeline = []) => {
+  const result = [];
+  for (const entry of timeline || []) {
+    const event = entry?.event;
+    if (!event) continue;
+    if (INTERNAL_DEBT_EVENTS.has(event) || event.startsWith("DEBT_")) continue;
+    const redact = isRedactedTimelineEvent(event) || isAdminActor(entry.actor);
+    result.push({
+      event,
+      date: entry.date ?? null,
+      reason: redact
+        ? event === contractEvent.disputeOpened
+          ? null
+          : PUBLIC_TIMELINE_NOTES[event] || null
+        : entry.reason ?? null,
+      actor: redact ? null : entry.actor ?? null,
+      refundCents: redact ? null : entry.refundCents ?? null,
+    });
   }
   return result;
 };
@@ -593,11 +646,11 @@ export const contractService = {
     }
     // Suspended accounts (admin bans set isActive:false + deletedAt) can't
     // enter new contracts. Strict checks so partially-populated docs pass.
-    if (member.isActive === false || member.deletedAt) {
+    if (member.isActive === false || member.deletedAt || member.suspendedAt) {
       throw new Error(contractErrors.MEMBER_INACTIVE);
     }
     const client = await userRepository.findById(clientId);
-    if (client && (client.isActive === false || client.deletedAt)) {
+    if (client && (client.isActive === false || client.deletedAt || client.suspendedAt)) {
       throw new Error(contractErrors.ACCOUNT_SUSPENDED);
     }
 
@@ -901,7 +954,7 @@ export const contractService = {
     }
 
     const member = await memberRepository.findById(contract.memberId);
-    if (member && (member.isActive === false || member.deletedAt)) {
+    if (member && (member.isActive === false || member.deletedAt || member.suspendedAt)) {
       throw new Error(contractErrors.MEMBER_INACTIVE);
     }
     if (!member?.stripeConnectAccountId) {
@@ -1869,7 +1922,7 @@ export const contractService = {
     if (!member) {
       throw new Error(contractErrors.MEMBER_NOT_FOUND);
     }
-    if (member.isActive === false || member.deletedAt) {
+    if (member.isActive === false || member.deletedAt || member.suspendedAt) {
       throw new Error(contractErrors.MEMBER_INACTIVE);
     }
     if (!member.stripeConnectAccountId) {
@@ -2676,19 +2729,11 @@ export const contractService = {
     }
 
     if (banMember && contract.memberId) {
-      await memberRepository.updateById(contract.memberId, {
-        isActive: false,
-        deletedAt: new Date(),
-        banReason: PUBLIC_SUSPENSION_REASON,
-      });
+      await applyBan(contract.memberId, "member", { adminActor, reason });
     }
 
     if (banUser && contract.clientId) {
-      await userRepository.updateUserById(contract.clientId, {
-        isActive: false,
-        deletedAt: new Date(),
-        banReason: PUBLIC_SUSPENSION_REASON,
-      });
+      await applyBan(contract.clientId, "client", { adminActor, reason });
     }
 
     return true;
@@ -2798,19 +2843,11 @@ export const contractService = {
     }
 
     if (banUser && contract.clientId) {
-      await userRepository.updateUserById(contract.clientId, {
-        isActive: false,
-        deletedAt: new Date(),
-        banReason: PUBLIC_SUSPENSION_REASON,
-      });
+      await applyBan(contract.clientId, "client", { adminActor, reason });
     }
 
     if (banMember && contract.memberId) {
-      await memberRepository.updateById(contract.memberId, {
-        isActive: false,
-        deletedAt: new Date(),
-        banReason: PUBLIC_SUSPENSION_REASON,
-      });
+      await applyBan(contract.memberId, "member", { adminActor, reason });
     }
 
     return true;
@@ -2980,20 +3017,12 @@ export const contractService = {
 
     if (banBoth || banMember) {
       if (contract.memberId) {
-        await memberRepository.updateById(contract.memberId, {
-          isActive: false,
-          deletedAt: new Date(),
-          banReason: PUBLIC_SUSPENSION_REASON,
-        });
+        await applyBan(contract.memberId, "member", { adminActor, reason });
       }
     }
     if (banBoth || banUser) {
       if (contract.clientId) {
-        await userRepository.updateUserById(contract.clientId, {
-          isActive: false,
-          deletedAt: new Date(),
-          banReason: PUBLIC_SUSPENSION_REASON,
-        });
+        await applyBan(contract.clientId, "client", { adminActor, reason });
       }
     }
 
@@ -3049,18 +3078,10 @@ export const contractService = {
     }
 
     if (banMember && contract.memberId) {
-      await memberRepository.updateById(contract.memberId, {
-        isActive: false,
-        deletedAt: new Date(),
-        banReason: PUBLIC_SUSPENSION_REASON,
-      });
+      await applyBan(contract.memberId, "member", { adminActor, reason });
     }
     if (banUser && contract.clientId) {
-      await userRepository.updateUserById(contract.clientId, {
-        isActive: false,
-        deletedAt: new Date(),
-        banReason: PUBLIC_SUSPENSION_REASON,
-      });
+      await applyBan(contract.clientId, "client", { adminActor, reason });
     }
 
     return true;
@@ -3146,6 +3167,47 @@ export const contractService = {
       );
       if (!updated) {
         throw new Error(contractErrors.DISPUTE_NOT_OPEN);
+      }
+      // Immediate containment: a banned party must not wait for carrier
+      // delivery (could be days) to lose access. Record applied timestamps so
+      // an explicit interim unban isn't undone at completion time, while any
+      // failed ban here is still retried in completeReturnForRefund.
+      const banFieldUpdates = {};
+      if (banMember && contract.memberId) {
+        try {
+          const banRes = await applyBan(contract.memberId, "member", { adminActor, reason });
+          if (banRes) {
+            banFieldUpdates["pendingResolution.memberBanAppliedAt"] = new Date();
+          }
+        } catch (banErr) {
+          console.error(
+            `[RETURN_FOR_REFUND_BAN] contract ${contract._id} member ban failed:`,
+            banErr?.message || banErr
+          );
+        }
+      }
+      if (banUser && contract.clientId) {
+        try {
+          const banRes = await applyBan(contract.clientId, "client", { adminActor, reason });
+          if (banRes) {
+            banFieldUpdates["pendingResolution.userBanAppliedAt"] = new Date();
+          }
+        } catch (banErr) {
+          console.error(
+            `[RETURN_FOR_REFUND_BAN] contract ${contract._id} client ban failed:`,
+            banErr?.message || banErr
+          );
+        }
+      }
+      if (Object.keys(banFieldUpdates).length > 0) {
+        try {
+          await contractRepository.updateById(contract._id, { $set: banFieldUpdates });
+        } catch (markErr) {
+          console.error(
+            `[RETURN_FOR_REFUND_BAN] contract ${contract._id} failed to record ban timestamps:`,
+            markErr?.message || markErr
+          );
+        }
       }
       // Best-effort deferred outbound label mint when a return-for-refund is
       // approved before READY_FOR_RETURN. Never rolls back the ruling; admins
@@ -3340,19 +3402,11 @@ export const contractService = {
       throw err;
     }
 
-    if (banMember && contract.memberId) {
-      await memberRepository.updateById(contract.memberId, {
-        isActive: false,
-        deletedAt: new Date(),
-        banReason: PUBLIC_SUSPENSION_REASON,
-      });
+    if (banMember && contract.memberId && !pr.memberBanAppliedAt) {
+      await applyBan(contract.memberId, "member", { adminActor, reason });
     }
-    if (banUser && contract.clientId) {
-      await userRepository.updateUserById(contract.clientId, {
-        isActive: false,
-        deletedAt: new Date(),
-        banReason: PUBLIC_SUSPENSION_REASON,
-      });
+    if (banUser && contract.clientId && !pr.userBanAppliedAt) {
+      await applyBan(contract.clientId, "client", { adminActor, reason });
     }
 
     return true;
@@ -3403,7 +3457,7 @@ export const contractService = {
     const role = ctx?.role || "";
     const dbUser = ctx?.dbUser || null;
     const isBanned = Boolean(
-      ctx?.isBanned || dbUser?.isActive === false || dbUser?.deletedAt
+      ctx?.isBanned || dbUser?.isActive === false || dbUser?.deletedAt || dbUser?.suspendedAt
     );
 
     if (!dbUser?._id || role === "admin") {
@@ -3458,7 +3512,10 @@ export const contractService = {
     return {
       isBanned,
       role,
-      suspendedAt: dbUser.deletedAt ? new Date(dbUser.deletedAt).toISOString() : null,
+      suspendedAt: (() => {
+        const at = dbUser.suspendedAt || dbUser.deletedAt;
+        return at ? new Date(at).toISOString() : null;
+      })(),
       banReason: dbUser.banReason || (isBanned ? PUBLIC_SUSPENSION_REASON : null),
       disputes,
     };

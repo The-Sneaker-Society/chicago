@@ -47,12 +47,16 @@ export const productService = {
   },
 
   /**
-   * Archives the Stripe product only if a matching product exists, then deletes it.
-   * Throws PRODUCT_NOT_FOUND instead of dereferencing a missing doc.
+   * Archives the Stripe product only if a matching product exists owned by the
+   * requesting member, then deletes it. Throws PRODUCT_NOT_FOUND on missing
+   * or non-owned products (NOT_FOUND-not-FORBIDDEN doctrine).
    */
-  async deleteProductById(id) {
+  async deleteProductById(id, memberId = null) {
     const product = await productRepository.findById(id);
     if (!product) {
+      throw new Error("PRODUCT_NOT_FOUND");
+    }
+    if (memberId && String(product.member) !== String(memberId)) {
       throw new Error("PRODUCT_NOT_FOUND");
     }
 
@@ -63,12 +67,19 @@ export const productService = {
   },
 
   /**
-   * Looks up the product and builds a Stripe Checkout payment link for its price.
-   * Throws PRODUCT_NOT_FOUND if the id doesn't resolve.
+   * Looks up an owned product and builds a Stripe Checkout payment link.
+   * Throws PRODUCT_NOT_FOUND if missing or owned by another member, and
+   * MEMBER_STRIPE_NOT_CONNECTED if the caller has not onboarded Stripe Connect.
    */
-  async createPaymentLink(productId, stripeConnectAccountId) {
+  async createPaymentLink(productId, stripeConnectAccountId, memberId = null) {
+    if (!stripeConnectAccountId) {
+      throw new Error("MEMBER_STRIPE_NOT_CONNECTED");
+    }
     const foundProduct = await productRepository.findById(productId);
     if (!foundProduct) {
+      throw new Error("PRODUCT_NOT_FOUND");
+    }
+    if (memberId && String(foundProduct.member) !== String(memberId)) {
       throw new Error("PRODUCT_NOT_FOUND");
     }
 

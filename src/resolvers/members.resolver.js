@@ -109,7 +109,10 @@ const Query = {
 };
 
 const Mutation = {
-  async createMember(parent, args, ctx, info) {
+  // Provisioning mutation: reachable by a signed-in (not yet provisioned)
+  // Clerk user, but the clerkId is bound to the verified session so callers
+  // can't forge accounts for other identities.
+  createMember: requireAuth(async (parent, args, ctx, info) => {
     const { clerkId, email } = args.data || {};
     if (!clerkId || !email) {
       throw new UserInputError("clerkId and email are required", {
@@ -118,6 +121,14 @@ const Mutation = {
           clerkId: !clerkId ? "clerkId is required." : undefined,
         },
       });
+    }
+
+    if (clerkId !== ctx.userId) {
+      throw new ForbiddenError("clerkId must match the authenticated user.");
+    }
+
+    if (ctx.role !== "member") {
+      throw new ForbiddenError("Only members can create a member profile.");
     }
 
     try {
@@ -136,7 +147,7 @@ const Mutation = {
       console.error(error);
       throw error;
     }
-  },
+  }),
   updateMember: requireMember(async (parent, args, ctx, info) => {
     // ctx.dbUser._id is the Mongo id for the requester's member document.
     try {
@@ -355,8 +366,15 @@ const Member = {
 };
 
 const PublicMember = {
+  // Suspended/inactive members can't take contracts — surface that through the
+  // existing flag so intake UIs disable ordering without a schema change.
   contractsDisabled(parent) {
-    return Boolean(parent.contractsDisabled);
+    return Boolean(
+      parent.contractsDisabled ||
+        parent.isActive === false ||
+        parent.deletedAt ||
+        parent.suspendedAt
+    );
   },
 };
 

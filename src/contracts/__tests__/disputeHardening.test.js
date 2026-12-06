@@ -48,6 +48,7 @@ jest.mock("../../stripe/stripe.service.js", () => ({
   releasePayoutToMember: jest.fn(),
   refundContractPayment: jest.fn(),
   getPaymentIntentDetails: jest.fn(),
+  cancelMemberSubscriptionImmediately: jest.fn(),
 }));
 jest.mock("../../shipping/shipping.service.js", () => ({
   shippingService: {
@@ -116,6 +117,8 @@ const resetMocks = () => {
 
   stripeService.releasePayoutToMember.mockReset();
   stripeService.refundContractPayment.mockReset();
+  stripeService.cancelMemberSubscriptionImmediately.mockReset();
+  stripeService.cancelMemberSubscriptionImmediately.mockResolvedValue({});
 };
 
 describe("Phase 2 — AWAITING_RETURN_FOR_REFUND state & transitions", () => {
@@ -248,6 +251,88 @@ describe("approveReturnForRefund", () => {
     expect(contractRepository.releaseResolutionClaim).toHaveBeenCalledWith("c1");
   });
 
+  describe("immediate containment (no deferred ban hole)", () => {
+    test("bans both parties at approval time, cancels the member subscription, and still stores the pending flags", async () => {
+      contractRepository.findById.mockResolvedValue(disputed());
+      contractRepository.updateIfStatus.mockResolvedValue({ _id: "c1" });
+      memberRepository.findById.mockResolvedValue({
+        _id: "m1",
+        isActive: true,
+        stripeCustomerId: "cus_m1",
+        stripeConnectAccountId: "acct_1",
+      });
+      userRepository.findById.mockResolvedValue({ _id: "u1", isActive: true });
+
+      await contractService.approveReturnForRefund("c1", {
+        refundCents: 10000,
+        banMember: true,
+        banUser: true,
+        reason: "INTERNAL MEMO",
+        adminActor: "admin:42",
+      });
+
+      expect(memberRepository.updateById).toHaveBeenCalledWith(
+        "m1",
+        expect.objectContaining({
+          isActive: false,
+          suspendedAt: expect.any(Date),
+          bannedBy: "admin:42",
+          banReason: PUBLIC_SUSPENSION_REASON,
+        })
+      );
+      expect(userRepository.updateUserById).toHaveBeenCalledWith(
+        "u1",
+        expect.objectContaining({ isActive: false, suspendedAt: expect.any(Date) })
+      );
+      expect(stripeService.cancelMemberSubscriptionImmediately).toHaveBeenCalledWith("cus_m1");
+      // Applied-ban timestamps recorded so interim unbans stay lifted.
+      expect(contractRepository.updateById).toHaveBeenCalledWith("c1", {
+        $set: {
+          "pendingResolution.memberBanAppliedAt": expect.any(Date),
+          "pendingResolution.userBanAppliedAt": expect.any(Date),
+        },
+      });
+      // Deferred flags are still persisted for the audit trail.
+      expect(contractRepository.updateIfStatus.mock.calls[0][2].pendingResolution).toEqual(
+        expect.objectContaining({ banMember: true, banUser: true })
+      );
+    });
+
+    test("does not ban when no ban flag is passed", async () => {
+      contractRepository.findById.mockResolvedValue(disputed());
+      contractRepository.updateIfStatus.mockResolvedValue({ _id: "c1" });
+      await contractService.approveReturnForRefund("c1", { refundCents: 10000 });
+      expect(memberRepository.updateById).not.toHaveBeenCalled();
+      expect(userRepository.updateUserById).not.toHaveBeenCalled();
+    });
+
+    test("does not ban when the approval itself loses the race", async () => {
+      contractRepository.findById.mockResolvedValue(disputed());
+      contractRepository.updateIfStatus.mockResolvedValue(null);
+      await expect(
+        contractService.approveReturnForRefund("c1", { refundCents: 5000, banMember: true })
+      ).rejects.toThrow(contractErrors.DISPUTE_NOT_OPEN);
+      expect(memberRepository.updateById).not.toHaveBeenCalled();
+    });
+
+    test("a ban failure never undoes the persisted ruling (completeReturnForRefund re-applies it)", async () => {
+      const errSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+      contractRepository.findById.mockResolvedValue(disputed());
+      contractRepository.updateIfStatus.mockResolvedValue({ _id: "c1" });
+      memberRepository.findById.mockResolvedValue({ _id: "m1", isActive: true });
+      memberRepository.updateById.mockRejectedValue(new Error("mongo blip"));
+
+      await expect(
+        contractService.approveReturnForRefund("c1", { refundCents: 5000, banMember: true })
+      ).resolves.toBe(true);
+      expect(errSpy).toHaveBeenCalledWith(
+        expect.stringContaining("member ban failed"),
+        "mongo blip"
+      );
+      errSpy.mockRestore();
+    });
+  });
+
   test("getDisputeQueue includes returnDeliveredAt ISO string for AWAITING_RETURN_FOR_REFUND items", async () => {
     const deliveredAt = new Date("2026-10-15T12:00:00.000Z");
     contractRepository.findFlagged.mockResolvedValue([
@@ -345,10 +430,12 @@ describe("completeReturnForRefund", () => {
       "m1",
       expect.objectContaining({
         isActive: false,
-        deletedAt: expect.any(Date),
+        suspendedAt: expect.any(Date),
         banReason: PUBLIC_SUSPENSION_REASON,
       })
     );
+    // deletedAt is reserved for self-deletion — bans must never write it.
+    expect(memberRepository.updateById.mock.calls[0][1]).not.toHaveProperty("deletedAt");
     expect(userRepository.updateUserById).not.toHaveBeenCalled();
   });
 
@@ -392,10 +479,54 @@ describe("completeReturnForRefund", () => {
     expect(stripeService.releasePayoutToMember).not.toHaveBeenCalled();
   });
 
+  test("completeReturnForRefund stays idempotent when approveReturnForRefund already suspended the party", async () => {
+    contractRepository.findById.mockResolvedValue(awaiting());
+    memberLedgerRepository.findOutstandingByMember.mockResolvedValue([]);
+    contractRepository.updateIfStatus.mockResolvedValue({ _id: "c1" });
+    stripeService.refundContractPayment.mockResolvedValue({ id: "re_1" });
+    stripeService.releasePayoutToMember.mockResolvedValue({ id: "tr_1" });
+    // Already contained at approval time.
+    memberRepository.findById.mockResolvedValue({
+      _id: "m1",
+      stripeConnectAccountId: "acct_1",
+      isActive: false,
+      suspendedAt: new Date("2026-10-10T00:00:00Z"),
+    });
+
+    await expect(contractService.completeReturnForRefund("c1", { adminActor: "admin:9" })).resolves.toBe(true);
+    expect(memberRepository.updateById).not.toHaveBeenCalled();
+  });
+
+  test("completeReturnForRefund does NOT re-ban a party that was banned at approval time and unbanned in the interim", async () => {
+    contractRepository.findById.mockResolvedValue(
+      awaiting({
+        banMember: true,
+        memberBanAppliedAt: new Date("2026-10-10T00:00:00Z"),
+      })
+    );
+    memberLedgerRepository.findOutstandingByMember.mockResolvedValue([]);
+    contractRepository.updateIfStatus.mockResolvedValue({ _id: "c1" });
+    stripeService.refundContractPayment.mockResolvedValue({ id: "re_1" });
+    stripeService.releasePayoutToMember.mockResolvedValue({ id: "tr_1" });
+    // Explicitly unbanned during the return window:
+    memberRepository.findById.mockResolvedValue({
+      _id: "m1",
+      stripeConnectAccountId: "acct_1",
+      isActive: true,
+      suspendedAt: null,
+    });
+
+    await expect(contractService.completeReturnForRefund("c1", { adminActor: "admin:9" })).resolves.toBe(true);
+    expect(memberRepository.updateById).not.toHaveBeenCalled();
+    expect(stripeService.cancelMemberSubscriptionImmediately).not.toHaveBeenCalled();
+  });
+
   test("resolveDisputeForUser sets public-safe banReason on banned accounts", async () => {
     contractRepository.findById.mockResolvedValue(disputed());
     contractRepository.updateIfStatus.mockResolvedValue({ _id: "c1" });
     stripeService.refundContractPayment.mockResolvedValue({ id: "re_u" });
+    memberRepository.findById.mockResolvedValueOnce({ _id: "m1", isActive: true });
+    userRepository.findById.mockResolvedValueOnce({ _id: "u1", isActive: true });
 
     await contractService.resolveDisputeForUser("c1", {
       banMember: true,
@@ -410,6 +541,12 @@ describe("completeReturnForRefund", () => {
     expect(userRepository.updateUserById).toHaveBeenCalledWith(
       "u1",
       expect.objectContaining({ banReason: PUBLIC_SUSPENSION_REASON })
+    );
+    // The admin memo stays in moderationHistory.internalReason only.
+    const memberUpdate = memberRepository.updateById.mock.calls[0][1];
+    expect(memberUpdate.banReason).not.toContain("SECRET");
+    expect(memberUpdate.$push.moderationHistory).toEqual(
+      expect.objectContaining({ action: "BAN", internalReason: "SECRET INTERNAL ADMIN NOTE" })
     );
   });
 });
@@ -687,6 +824,31 @@ describe("Suspended account & read-only user dispute views", () => {
     expect(res.disputes[1].resolutionOutcome).toBe("Resolved in favor of customer");
     expect(JSON.stringify(res)).not.toContain("INTERNAL MEMO");
     expect(JSON.stringify(res)).not.toContain("SECRET");
+  });
+
+  test("getMyAccountStatus reports suspendedAt (preferred over legacy deletedAt) for suspended accounts", async () => {
+    const suspendedAt = new Date("2026-11-05T10:00:00Z");
+    contractRepository.findForParty.mockResolvedValue([]);
+    const res = await contractService.getMyAccountStatus({
+      userId: "clerk_m1",
+      role: "member",
+      isBanned: true,
+      dbUser: {
+        _id: "m1",
+        isActive: false,
+        suspendedAt,
+        deletedAt: new Date("2026-01-01T00:00:00Z"),
+      },
+    });
+    expect(res.isBanned).toBe(true);
+    expect(res.suspendedAt).toBe(suspendedAt.toISOString());
+
+    const viaSuspendedOnly = await contractService.getMyAccountStatus({
+      userId: "clerk_m1",
+      role: "member",
+      dbUser: { _id: "m1", suspendedAt },
+    });
+    expect(viaSuspendedOnly.isBanned).toBe(true);
   });
 
   test("getMyAccountStatus returns non-banned empty list for admin", async () => {

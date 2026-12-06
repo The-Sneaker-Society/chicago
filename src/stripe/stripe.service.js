@@ -714,6 +714,84 @@ export const cancelMemberSubscription = async (customerId) => {
   }
 };
 
+// Subscription states that still entitle (or may still bill) a member.
+const CANCELABLE_SUBSCRIPTION_STATUSES = [
+  "active",
+  "trialing",
+  "past_due",
+  "unpaid",
+  "paused",
+  "incomplete",
+];
+
+const isAlreadyCanceledStripeError = (err) =>
+  err?.code === "resource_missing" ||
+  err?.statusCode === 404 ||
+  /already canceled|no such subscription/i.test(err?.message || "");
+
+/**
+ * Immediately cancels (not at period end) every live subscription for a
+ * customer. Used by account suspension — a banned member must stop being
+ * billed and lose entitlement right away. Idempotent: already-canceled
+ * subscriptions are skipped, so repeated calls are safe.
+ */
+export const cancelMemberSubscriptionImmediately = async (customerId) => {
+  if (!customerId) {
+    throw new Error("Missing customer Id");
+  }
+
+  const subscriptions = await stripe.subscriptions.list({
+    customer: customerId,
+    status: "all",
+    limit: 100,
+  });
+
+  const canceledIds = [];
+  let firstError = null;
+  for (const sub of subscriptions?.data || []) {
+    if (!CANCELABLE_SUBSCRIPTION_STATUSES.includes(sub.status)) continue;
+    try {
+      await stripe.subscriptions.cancel(sub.id);
+      canceledIds.push(sub.id);
+    } catch (err) {
+      if (isAlreadyCanceledStripeError(err)) continue;
+      if (!firstError) firstError = err;
+      console.error(
+        `cancelMemberSubscriptionImmediately: failed to cancel ${sub.id}:`,
+        err?.message || err
+      );
+    }
+  }
+
+  if (canceledIds.length > 0 || !firstError) {
+    try {
+      await syncStripeDataToKV(customerId);
+    } catch (syncError) {
+      console.error(
+        "cancelMemberSubscriptionImmediately: KV sync failed:",
+        syncError?.message || syncError
+      );
+    }
+
+    // Only overwrite "inactive" when a live subscription was actually canceled
+    // so never-subscribed members don't drift from Redis KV ("none").
+    const mongoFilter =
+      canceledIds.length > 0
+        ? { stripeCustomerId: customerId }
+        : { stripeCustomerId: customerId, subscriptionStatus: { $ne: "inactive" } };
+    await MemberModel.updateOne(
+      mongoFilter,
+      { $set: { subscriptionStatus: "canceled" } }
+    );
+  }
+
+  if (firstError) {
+    throw firstError;
+  }
+
+  return { canceledSubscriptionIds: canceledIds };
+};
+
 export const reactivateMemberSubscription = async (customerId, priceId) => {
   if (!customerId) {
     throw new Error("Missing customer Id");
@@ -796,6 +874,14 @@ export const reactivateMemberSubscription = async (customerId, priceId) => {
   }
 };
 
+// Missing/invalid period ends (e.g. a canceled-and-synced KV record) must yield
+// null — `new Date(undefined * 1000).toISOString()` throws RangeError.
+const periodEndToIso = (epochSeconds) => {
+  if (!epochSeconds) return null;
+  const date = new Date(Number(epochSeconds) * 1000);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+};
+
 export const getMemberSubscriptionDetails = async (customerId) => {
   if (!customerId) {
     throw Error("Missing customer Id");
@@ -809,7 +895,7 @@ export const getMemberSubscriptionDetails = async (customerId) => {
       const subData = JSON.parse(stripeData);
       return {
         status: subData.status,
-        currentPeriodEnd: new Date(subData.currentPeriodEnd * 1000).toISOString(),
+        currentPeriodEnd: periodEndToIso(subData.currentPeriodEnd),
         paymentMethod: subData.paymentMethod ?? null,
         cancelAtPeriodEnd: subData.cancelAtPeriodEnd ?? false,
         isPaused: subData.isPaused ?? false,
@@ -832,7 +918,7 @@ export const getMemberSubscriptionDetails = async (customerId) => {
 
       const subscriptionDetails = {
         status: sub.status,
-        currentPeriodEnd: new Date(sub.current_period_end * 1000).toISOString(),
+        currentPeriodEnd: periodEndToIso(sub.current_period_end),
         paymentMethod:
           pm && typeof pm !== "string"
             ? { brand: pm.card?.brand ?? null, last4: pm.card?.last4 ?? null }

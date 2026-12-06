@@ -20,6 +20,7 @@ describe("ban enforcement in auth guards", () => {
     ["ctx.isBanned", (base) => ({ ...base, isBanned: true })],
     ["dbUser.isActive === false", (base) => ({ ...base, dbUser: { ...base.dbUser, isActive: false } })],
     ["dbUser.deletedAt set", (base) => ({ ...base, dbUser: { ...base.dbUser, deletedAt: new Date() } })],
+    ["dbUser.suspendedAt set", (base) => ({ ...base, dbUser: { ...base.dbUser, suspendedAt: new Date() } })],
   ];
 
   describe.each(banned)("banned via %s", (_label, mutate) => {

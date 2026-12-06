@@ -132,18 +132,32 @@ const Chat = {
   },
 };
 
+// Subscriptions are long-lived, so authorization happens when the stream is
+// opened: authenticated + not suspended (requireAuth) AND a participant of the
+// chat. A chat that isn't yours is indistinguishable from one that doesn't exist.
+const subscribeToChatTrigger = (trigger) =>
+  requireAuth(async (parent, args, ctx) => {
+    const chatId = args?.data?.chatId;
+    if (!chatId) {
+      throw new UserInputError("chatId is required");
+    }
+    try {
+      await chatService.getChatById(chatId, ctx.dbUser?._id);
+    } catch (e) {
+      if (e.message === chatErrors.CHAT_NOT_FOUND) {
+        throw new UserInputError(" Chat does not exist");
+      }
+      throw e;
+    }
+    return pubsub.asyncIterator([`${trigger} ${chatId}`]);
+  });
+
 const Subscription = {
   subscribeToChat: {
-    subscribe: (parent, args, ctx, info) => {
-      const { chatId } = args.data;
-      return pubsub.asyncIterator([`MESSAGE_CREATED ${chatId}`]);
-    },
+    subscribe: subscribeToChatTrigger("MESSAGE_CREATED"),
   },
   messageUpdated: {
-    subscribe: (parent, args, ctx, info) => {
-      const { chatId } = args.data;
-      return pubsub.asyncIterator([`MESSAGE_UPDATED ${chatId}`]);
-    },
+    subscribe: subscribeToChatTrigger("MESSAGE_UPDATED"),
   },
 };
 
