@@ -15,6 +15,9 @@ jest.mock("../../stripe/stripe.service.js", () => ({
   cancelMemberSubscriptionImmediately: jest.fn(),
 }));
 jest.mock("../../utils/sendEmail.js", () => ({ sendEmail: jest.fn() }));
+jest.mock("../banContainment.js", () => ({ sweepContractsOnBan: jest.fn() }));
+
+import { sweepContractsOnBan } from "../banContainment.js";
 
 const activeMember = (overrides = {}) => ({
   _id: "m1",
@@ -36,6 +39,11 @@ describe("moderation.service", () => {
     userRepository.updateUserById.mockResolvedValue({});
     stripeService.cancelMemberSubscriptionImmediately.mockResolvedValue({});
     sendEmail.mockResolvedValue({ sent: true });
+    sweepContractsOnBan.mockResolvedValue({
+      canceledContracts: [],
+      canceledChangeOrders: [],
+      frozenPayouts: [],
+    });
   });
   afterEach(() => errorSpy.mockRestore());
 
@@ -170,6 +178,34 @@ describe("moderation.service", () => {
       expect(errorSpy).toHaveBeenCalledWith(
         expect.stringContaining("failed to send suspension email"),
         "smtp down"
+      );
+    });
+
+    test("calls sweepContractsOnBan with publish and is fail-safe when sweep throws", async () => {
+      const publish = jest.fn();
+      memberRepository.findById.mockResolvedValue(activeMember());
+      sweepContractsOnBan.mockRejectedValue(new Error("sweep db hiccup"));
+
+      await expect(
+        banAccount({
+          partyId: "m1",
+          partyRole: "member",
+          adminActor: "admin:9",
+          publish,
+        })
+      ).resolves.toEqual({ alreadySuspended: false });
+
+      expect(sweepContractsOnBan).toHaveBeenCalledWith({
+        partyId: "m1",
+        partyRole: "member",
+        adminActor: "admin:9",
+        publish,
+      });
+      expect(memberRepository.updateById).toHaveBeenCalledTimes(1);
+      expect(sendEmail).toHaveBeenCalledTimes(1);
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining("failed to sweep contracts"),
+        "sweep db hiccup"
       );
     });
 

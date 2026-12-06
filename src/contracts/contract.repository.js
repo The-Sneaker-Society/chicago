@@ -1,6 +1,11 @@
 import mongoose from "mongoose";
 import ContractModel from "../models/Contract.model";
-import { contractStatus, changeOrderStatus } from "./contract.constants.js";
+import {
+  contractStatus,
+  contractEvent,
+  payoutStatus,
+  changeOrderStatus,
+} from "./contract.constants.js";
 
 // Aggregation pipelines do NOT cast query values, so string ids must be
 // converted explicitly or `$in` silently matches nothing.
@@ -79,6 +84,18 @@ export const contractRepository = {
   async updateIfStatus(id, expectedStatus, updates, options = {}) {
     return await ContractModel.findOneAndUpdate(
       { _id: id, status: expectedStatus },
+      updates,
+      { new: true, ...options }
+    );
+  },
+
+  async updateIfStatusUnlocked(id, expectedStatus, updates, options = {}) {
+    return await ContractModel.findOneAndUpdate(
+      {
+        _id: id,
+        status: expectedStatus,
+        disputeResolutionInProgress: { $ne: true },
+      },
       updates,
       { new: true, ...options }
     );
@@ -328,6 +345,92 @@ export const contractRepository = {
     return await ContractModel.findOneAndUpdate(
       { _id: contractId, "changeOrders._id": changeOrderId },
       update,
+      { new: true }
+    );
+  },
+
+  /**
+   * Atomically freezes a pending payout on a DELIVERED_TO_USER contract so the
+   * 72h auto-payout cron cannot release funds to a suspended member.
+   */
+  async freezePendingPayout(contractId) {
+    return await ContractModel.findOneAndUpdate(
+      {
+        _id: contractId,
+        status: contractStatus.deliveredToUser,
+        payoutStatus: payoutStatus.pending,
+      },
+      { $set: { payoutStatus: payoutStatus.frozen } },
+      { new: true }
+    );
+  },
+
+  /**
+   * Atomically records client access to the inbound shipping label: stamps
+   * `inboundLabelAccessedAt` only on the first access (when currently null)
+   * and increments `inboundLabelAccessCount`.
+   */
+  async recordInboundLabelAccess(contractId, now = new Date()) {
+    await ContractModel.findOneAndUpdate(
+      { _id: contractId, inboundLabelAccessedAt: null },
+      { $set: { inboundLabelAccessedAt: now } }
+    );
+    return await ContractModel.findByIdAndUpdate(
+      contractId,
+      { $inc: { inboundLabelAccessCount: 1 } },
+      { new: true }
+    );
+  },
+
+  /**
+   * Atomically flags a CANCELED contract whose shipping label was scanned by
+   * the carrier. Preserves the first `canceledLabelScannedAt` timestamp and
+   * appends `CANCELED_LABEL_SCANNED` once per scan state so webhook retries
+   * never spam the timeline or support email.
+   */
+  async recordCanceledLabelScan(
+    contractId,
+    { leg, scanState, trackingNumber, now = new Date() } = {}
+  ) {
+    const safeLeg = String(leg || "shipping");
+    const escapedLeg = safeLeg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const safeState = String(scanState || "unknown");
+    const escapedState = safeState.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const reason = `Canceled contract ${safeLeg} label scanned (${safeState}${
+      trackingNumber ? `, tracking ${trackingNumber}` : ""
+    })`;
+    await ContractModel.findOneAndUpdate(
+      {
+        _id: contractId,
+        status: contractStatus.canceled,
+        canceledLabelScannedAt: null,
+      },
+      { $set: { canceledLabelScannedAt: now } }
+    );
+    return await ContractModel.findOneAndUpdate(
+      {
+        _id: contractId,
+        status: contractStatus.canceled,
+        timeline: {
+          $not: {
+            $elemMatch: {
+              event: contractEvent.canceledLabelScanned,
+              reason: { $regex: `${escapedLeg} label scanned \\(${escapedState}` },
+            },
+          },
+        },
+      },
+      {
+        $set: { canceledLabelAlert: true },
+        $push: {
+          timeline: {
+            event: contractEvent.canceledLabelScanned,
+            date: now,
+            actor: "shippo",
+            reason,
+          },
+        },
+      },
       { new: true }
     );
   },

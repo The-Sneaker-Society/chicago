@@ -27,6 +27,17 @@ jest.mock("../../shipping/shipping.repository.js", () => ({
     pushTimeline: jest.fn(),
   },
 }));
+jest.mock("../../members/member.repository.js", () => ({
+  memberRepository: {
+    findById: jest.fn(),
+    findByStripeCustomerId: jest.fn(),
+  },
+}));
+jest.mock("../../users/user.repository.js", () => ({
+  userRepository: {
+    findById: jest.fn(),
+  },
+}));
 
 import ContractModel from "../../models/Contract.model.js";
 import MessageModel from "../../models/Messages.Model.js";
@@ -35,9 +46,12 @@ import {
   computePayoutAmount,
   ensureLabels,
   handleStripeWebhook,
+  handleContractPayment,
   handleChangeOrderPayment,
   allowedEvents,
 } from "../stripeWebhookHandler.js";
+import { memberRepository } from "../../members/member.repository.js";
+import { userRepository } from "../../users/user.repository.js";
 import { stripe } from "../config.js";
 import { syncStripeDataToKV } from "../../utils/redis/stripeSubscritpitonCache";
 import {
@@ -849,12 +863,20 @@ describe("Supplemental Change Order Stripe webhooks", () => {
     expect(syncStripeDataToKV).not.toHaveBeenCalled();
   });
 
-  it("base checkout.session.completed persists baseCapturedCents", async () => {
+  it("base checkout.session.completed persists baseCapturedCents via atomic CAS", async () => {
     ContractModel.findById
-      .mockReturnValueOnce({ select: jest.fn().mockResolvedValue({ paymentStatus: null }) })
+      .mockResolvedValueOnce({
+        _id: "c_base",
+        status: contractStatus.priceProposed,
+        paymentStatus: null,
+        memberId: "m1",
+        clientId: "u1",
+      })
       .mockReturnValueOnce({ select: jest.fn().mockResolvedValue({ shippingFee: 20, insuranceFee: 5 }) })
       .mockResolvedValueOnce({ _id: "c_base", status: contractStatus.canceled });
-    ContractModel.findByIdAndUpdate.mockResolvedValue({});
+    memberRepository.findById.mockResolvedValue({ _id: "m1", isActive: true });
+    userRepository.findById.mockResolvedValue({ _id: "u1", isActive: true });
+    ContractModel.findOneAndUpdate.mockResolvedValue({ _id: "c_base", status: contractStatus.readyToShip });
     MessageModel.findOneAndUpdate.mockResolvedValue(null);
 
     await dispatch({
@@ -874,15 +896,368 @@ describe("Supplemental Change Order Stripe webhooks", () => {
       },
     });
 
-    expect(ContractModel.findByIdAndUpdate).toHaveBeenCalledWith(
-      "c_base",
+    expect(ContractModel.findOneAndUpdate).toHaveBeenCalledWith(
+      {
+        _id: "c_base",
+        status: {
+          $in: [
+            contractStatus.pendingReview,
+            contractStatus.priceProposed,
+            contractStatus.awaitingPayment,
+          ],
+        },
+        paymentStatus: { $ne: "paid" },
+      },
       expect.objectContaining({
         stripePaymentIntentId: "pi_base_1",
         baseCapturedCents: 13300,
         payoutAmount: 85,
         platformFee: 15,
         taxFee: 8,
+        status: contractStatus.readyToShip,
+      }),
+      { new: true }
+    );
+  });
+
+  it("handleContractPayment auto-refunds and skips ensureLabels when member is banned", async () => {
+    const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+    ContractModel.findById.mockResolvedValue({
+      _id: "c_ban_mem",
+      status: contractStatus.priceProposed,
+      paymentStatus: null,
+      memberId: "m_banned",
+      clientId: "u_ok",
+      timeline: [],
+    });
+    memberRepository.findById.mockResolvedValue({ _id: "m_banned", isActive: false, suspendedAt: new Date() });
+    userRepository.findById.mockResolvedValue({ _id: "u_ok", isActive: true });
+    stripe.refunds.create.mockResolvedValue({ id: "re_ban_1" });
+    ContractModel.findOneAndUpdate.mockResolvedValue({});
+
+    await handleContractPayment({
+      id: "cs_ban_1",
+      payment_intent: "pi_ban_1",
+      amount_total: 20000,
+      metadata: { contractId: "c_ban_mem", platformFeeCents: "3000" },
+    });
+
+    expect(stripe.refunds.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payment_intent: "pi_ban_1",
+        reason: "requested_by_customer",
+        metadata: expect.objectContaining({ contractId: "c_ban_mem", reason: "late_contract_payment" }),
+      }),
+      { idempotencyKey: "late_contract_refund_c_ban_mem_pi_ban_1" }
+    );
+    expect(ContractModel.findOneAndUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        _id: "c_ban_mem",
+        timeline: {
+          $not: {
+            $elemMatch: {
+              event: contractEvent.latePaymentRefunded,
+              reason: { $regex: "pi_ban_1" },
+            },
+          },
+        },
+      }),
+      expect.objectContaining({
+        $push: {
+          timeline: expect.objectContaining({
+            event: contractEvent.latePaymentRefunded,
+            actor: "stripe",
+          }),
+        },
       })
     );
+    expect(shippingService.createInboundLabel).not.toHaveBeenCalled();
+    warnSpy.mockRestore();
+  });
+
+  it("handleContractPayment auto-refunds and skips ensureLabels when client is banned", async () => {
+    const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+    ContractModel.findById.mockResolvedValue({
+      _id: "c_ban_cli",
+      status: contractStatus.awaitingPayment,
+      paymentStatus: null,
+      memberId: "m_ok",
+      clientId: "u_banned",
+      timeline: [],
+    });
+    memberRepository.findById.mockResolvedValue({ _id: "m_ok", isActive: true });
+    userRepository.findById.mockResolvedValue({ _id: "u_banned", deletedAt: new Date() });
+    stripe.refunds.create.mockResolvedValue({ id: "re_ban_2" });
+    ContractModel.findOneAndUpdate.mockResolvedValue({});
+
+    await handleContractPayment({
+      id: "cs_ban_2",
+      payment_intent: "pi_ban_2",
+      amount_total: 15000,
+      metadata: { contractId: "c_ban_cli", platformFeeCents: "2250" },
+    });
+
+    expect(stripe.refunds.create).toHaveBeenCalledWith(
+      expect.objectContaining({ payment_intent: "pi_ban_2" }),
+      { idempotencyKey: "late_contract_refund_c_ban_cli_pi_ban_2" }
+    );
+    expect(shippingService.createInboundLabel).not.toHaveBeenCalled();
+    warnSpy.mockRestore();
+  });
+
+  it("handleContractPayment auto-refunds when atomic CAS loses to concurrent cancellation", async () => {
+    const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+    ContractModel.findById
+      .mockResolvedValueOnce({
+        _id: "c_cas_lost",
+        status: contractStatus.priceProposed,
+        paymentStatus: null,
+        memberId: "m_ok",
+        clientId: "u_ok",
+        timeline: [],
+      })
+      .mockReturnValueOnce({ select: jest.fn().mockResolvedValue({ shippingFee: 0, insuranceFee: 0 }) })
+      .mockResolvedValueOnce({
+        _id: "c_cas_lost",
+        status: contractStatus.canceled,
+        paymentStatus: null,
+        timeline: [],
+      });
+    memberRepository.findById.mockResolvedValue({ _id: "m_ok", isActive: true });
+    userRepository.findById.mockResolvedValue({ _id: "u_ok", isActive: true });
+    ContractModel.findOneAndUpdate
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({});
+    stripe.refunds.create.mockResolvedValue({ id: "re_cas_1" });
+
+    await handleContractPayment({
+      id: "cs_cas_1",
+      payment_intent: "pi_cas_1",
+      amount_total: 10000,
+      metadata: { contractId: "c_cas_lost", platformFeeCents: "1500" },
+    });
+
+    expect(stripe.refunds.create).toHaveBeenCalledWith(
+      expect.objectContaining({ payment_intent: "pi_cas_1" }),
+      { idempotencyKey: "late_contract_refund_c_cas_lost_pi_cas_1" }
+    );
+    expect(ContractModel.findOneAndUpdate).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        _id: "c_cas_lost",
+        timeline: {
+          $not: {
+            $elemMatch: {
+              event: contractEvent.latePaymentRefunded,
+              reason: { $regex: "pi_cas_1" },
+            },
+          },
+        },
+      }),
+      expect.any(Object)
+    );
+    expect(shippingService.createInboundLabel).not.toHaveBeenCalled();
+    warnSpy.mockRestore();
+  });
+
+  it("handleContractPayment does NOT refund when CAS returns null because same PI concurrently succeeded", async () => {
+    ContractModel.findById
+      .mockResolvedValueOnce({
+        _id: "c_dup_race",
+        status: contractStatus.priceProposed,
+        paymentStatus: null,
+        memberId: "m_ok",
+        clientId: "u_ok",
+      })
+      .mockReturnValueOnce({ select: jest.fn().mockResolvedValue({ shippingFee: 0, insuranceFee: 0 }) })
+      .mockResolvedValueOnce({
+        _id: "c_dup_race",
+        status: contractStatus.readyToShip,
+        paymentStatus: "paid",
+        stripePaymentIntentId: "pi_same_1",
+      })
+      .mockResolvedValueOnce({ _id: "c_dup_race", status: contractStatus.canceled });
+    memberRepository.findById.mockResolvedValue({ _id: "m_ok", isActive: true });
+    userRepository.findById.mockResolvedValue({ _id: "u_ok", isActive: true });
+    ContractModel.findOneAndUpdate.mockResolvedValueOnce(null);
+
+    await handleContractPayment({
+      id: "cs_dup_1",
+      payment_intent: "pi_same_1",
+      amount_total: 10000,
+      metadata: { contractId: "c_dup_race", platformFeeCents: "1500" },
+    });
+
+    expect(stripe.refunds.create).not.toHaveBeenCalled();
+  });
+
+  it("handleChangeOrderPayment auto-refunds without transitioning to PAID when a party is banned", async () => {
+    ContractModel.findById.mockResolvedValue({
+      _id: "c_co_ban",
+      status: contractStatus.workInProgress,
+      memberId: "m_banned",
+      clientId: "u_ok",
+      changeOrders: [
+        { _id: "co_ban_1", title: "Extra dye", amount: 50, status: changeOrderStatus.pending },
+      ],
+      timeline: [],
+    });
+    memberRepository.findById.mockResolvedValue({ _id: "m_banned", suspendedAt: new Date() });
+    userRepository.findById.mockResolvedValue({ _id: "u_ok", isActive: true });
+    stripe.refunds.create.mockResolvedValue({ id: "re_co_ban_1" });
+    ContractModel.findOneAndUpdate.mockResolvedValue({});
+
+    await handleChangeOrderPayment({
+      id: "cs_co_ban_1",
+      payment_intent: "pi_co_ban_1",
+      amount_total: 5000,
+      total_details: { amount_tax: 0 },
+      metadata: { contractId: "c_co_ban", changeOrderId: "co_ban_1", platformFeeCents: "750" },
+    });
+
+    expect(stripe.refunds.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payment_intent: "pi_co_ban_1",
+        metadata: expect.objectContaining({
+          reason: "late_change_order_payment",
+          changeOrderId: "co_ban_1",
+        }),
+      }),
+      { idempotencyKey: "late_co_refund_co_ban_1_pi_co_ban_1" }
+    );
+    // Must NEVER run the PENDING -> PAID update
+    expect(ContractModel.findOneAndUpdate).toHaveBeenCalledTimes(1);
+    expect(ContractModel.findOneAndUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        _id: "c_co_ban",
+        timeline: {
+          $not: {
+            $elemMatch: {
+              event: contractEvent.changeOrderLatePaymentRefunded,
+              reason: { $regex: "pi_co_ban_1" },
+            },
+          },
+        },
+      }),
+      expect.any(Object)
+    );
+  });
+
+  it("LATE_PAYMENT_REFUNDED dedups timeline push on webhook retry when already logged for same paymentIntentId", async () => {
+    const canceledWithLoggedRefund = {
+      _id: "c_late_dedup",
+      status: contractStatus.canceled,
+      memberId: "m1",
+      clientId: "u1",
+      timeline: [
+        {
+          event: contractEvent.latePaymentRefunded,
+          reason: "Auto-refunded late payment pi_late_dup (contract status CANCELED)",
+        },
+      ],
+    };
+    ContractModel.findById
+      .mockResolvedValueOnce(canceledWithLoggedRefund)
+      .mockReturnValueOnce({ select: jest.fn().mockResolvedValue({ shippingFee: 0, insuranceFee: 0 }) })
+      .mockResolvedValueOnce(canceledWithLoggedRefund);
+    memberRepository.findById.mockResolvedValue({ _id: "m1", isActive: true });
+    userRepository.findById.mockResolvedValue({ _id: "u1", isActive: true });
+    ContractModel.findOneAndUpdate.mockResolvedValueOnce(null);
+    stripe.refunds.create.mockResolvedValue({ id: "re_dup_safe" });
+
+    await handleContractPayment({
+      id: "cs_late_dup",
+      payment_intent: "pi_late_dup",
+      amount_total: 10000,
+      metadata: { contractId: "c_late_dedup", platformFeeCents: "1500" },
+    });
+
+    expect(stripe.refunds.create).toHaveBeenCalledTimes(1);
+    // Only the failed CAS status transition call runs — no duplicate timeline $push
+    expect(ContractModel.findOneAndUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("handleContractPayment concurrent same-PI retry crossing a ban skips refund and skips ensureLabels when already PAID", async () => {
+    ContractModel.findById
+      .mockResolvedValueOnce({
+        _id: "c_cross_ban",
+        status: contractStatus.priceProposed,
+        paymentStatus: "unpaid",
+        memberId: "m_just_banned",
+        clientId: "u1",
+        timeline: [],
+      })
+      .mockResolvedValueOnce({
+        _id: "c_cross_ban",
+        status: contractStatus.readyToShip,
+        paymentStatus: "paid",
+        stripePaymentIntentId: "pi_cross_1",
+      });
+    memberRepository.findById.mockResolvedValue({ _id: "m_just_banned", isActive: false, suspendedAt: new Date() });
+    userRepository.findById.mockResolvedValue({ _id: "u1", isActive: true });
+
+    await handleContractPayment({
+      id: "cs_cross_1",
+      payment_intent: "pi_cross_1",
+      amount_total: 10000,
+      metadata: { contractId: "c_cross_ban", platformFeeCents: "1500" },
+    });
+
+    expect(stripe.refunds.create).not.toHaveBeenCalled();
+    expect(shippingService.createInboundLabel).not.toHaveBeenCalled();
+  });
+
+  it("handleChangeOrderPayment concurrent same-PI retry crossing a ban skips refund when CO already PAID", async () => {
+    ContractModel.findById
+      .mockResolvedValueOnce({
+        _id: "c_co_cross",
+        status: contractStatus.workInProgress,
+        memberId: "m_just_banned",
+        clientId: "u1",
+        changeOrders: [{ _id: "co_cross_1", amount: 50, status: changeOrderStatus.pending }],
+        timeline: [],
+      })
+      .mockResolvedValueOnce({
+        _id: "c_co_cross",
+        changeOrders: [
+          {
+            _id: "co_cross_1",
+            status: changeOrderStatus.paid,
+            stripePaymentIntentId: "pi_co_cross_1",
+          },
+        ],
+      });
+    memberRepository.findById.mockResolvedValue({ _id: "m_just_banned", isActive: false, suspendedAt: new Date() });
+    userRepository.findById.mockResolvedValue({ _id: "u1", isActive: true });
+    ContractModel.findOneAndUpdate.mockResolvedValueOnce(null);
+
+    await handleChangeOrderPayment({
+      id: "cs_co_cross",
+      payment_intent: "pi_co_cross_1",
+      amount_total: 5000,
+      total_details: { amount_tax: 0 },
+      metadata: { contractId: "c_co_cross", changeOrderId: "co_cross_1", platformFeeCents: "750" },
+    });
+
+    expect(stripe.refunds.create).not.toHaveBeenCalled();
+  });
+
+  it("ensureLabels skips inbound label purchase when a party is banned", async () => {
+    ContractModel.findById
+      .mockResolvedValueOnce({
+        _id: "c_ens_ban",
+        status: contractStatus.readyToShip,
+        memberId: "m_banned",
+        clientId: "u_ok",
+      })
+      .mockReturnValueOnce({
+        select: jest.fn().mockResolvedValue({ status: contractStatus.readyToShip }),
+      });
+    memberRepository.findById.mockResolvedValue({ _id: "m_banned", isActive: false, suspendedAt: new Date() });
+    userRepository.findById.mockResolvedValue({ _id: "u_ok", isActive: true });
+
+    await ensureLabels("c_ens_ban");
+
+    expect(shippingService.createInboundLabel).not.toHaveBeenCalled();
+    expect(shippingRepository.saveLabels).not.toHaveBeenCalled();
   });
 });

@@ -14,6 +14,7 @@ import {
 } from "../contracts/contract.constants.js";
 import { refundContractPayment, cancelMemberSubscriptionImmediately } from "./stripe.service";
 import { memberRepository } from "../members/member.repository.js";
+import { userRepository } from "../users/user.repository.js";
 import { shippingService } from "../shipping/shipping.service.js";
 import { shippingRepository } from "../shipping/shipping.repository.js";
 
@@ -110,6 +111,9 @@ async function expireProposal(checkoutSessionId) {
 }
 
 const escapeRegExp = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const isAccountBanned = (doc) =>
+  Boolean(doc && (doc.isActive === false || doc.suspendedAt || doc.deletedAt));
 
 async function handleChargeDisputeCreated(dispute) {
   const paymentIntentId =
@@ -409,19 +413,99 @@ async function handleStripeEvent(event) {
 // Idempotent: Stripe retries a 500'd webhook with the same payment_intent.
 // A repeat delivery skips the payment update and only ensures labels exist,
 // so retries can never double-charge math or duplicate labels.
-async function handleContractPayment(session) {
-  const { contractId, platformFeeCents, stripeConnectAccountId } = session.metadata;
+export async function handleContractPayment(session) {
+  const { contractId, platformFeeCents } = session.metadata || {};
   const feeCents = parseInt(platformFeeCents, 10) || PLATFORM_FEE_CENTS;
+  const paymentIntentId =
+    typeof session.payment_intent === "string"
+      ? session.payment_intent
+      : session.payment_intent?.id;
 
-  const alreadyPaid = await ContractModel.findById(contractId).select(
-    "paymentStatus stripePaymentIntentId"
-  );
+  if (!contractId) {
+    return;
+  }
+
+  const contract = await ContractModel.findById(contractId);
+  if (!contract) {
+    console.warn(
+      `[STRIPE HOOK] Contract ${contractId} not found for checkout session ${session.id}`
+    );
+    return;
+  }
+
   if (
-    alreadyPaid?.paymentStatus === "paid" &&
-    alreadyPaid?.stripePaymentIntentId === session.payment_intent
+    contract.paymentStatus === "paid" &&
+    contract.stripePaymentIntentId === paymentIntentId
   ) {
     console.log(`[STRIPE HOOK] Contract ${contractId} already processed — ensuring labels only.`);
     await ensureLabels(contractId);
+    return;
+  }
+
+  const refundLateContractPayment = async (existingTimeline, detail) => {
+    if (!paymentIntentId) return;
+    await refundContractPayment({
+      paymentIntentId,
+      reason: "requested_by_customer",
+      contractId,
+      idempotencyKey: `late_contract_refund_${contractId}_${paymentIntentId}`,
+      metadata: {
+        reason: "late_contract_payment",
+        detail,
+      },
+    });
+    const alreadyLogged = (existingTimeline || []).some(
+      (t) =>
+        t.event === contractEvent.latePaymentRefunded &&
+        t.reason?.includes(String(paymentIntentId))
+    );
+    if (!alreadyLogged) {
+      await ContractModel.findOneAndUpdate(
+        {
+          _id: contractId,
+          timeline: {
+            $not: {
+              $elemMatch: {
+                event: contractEvent.latePaymentRefunded,
+                reason: { $regex: escapeRegExp(paymentIntentId) },
+              },
+            },
+          },
+        },
+        {
+          $push: {
+            timeline: {
+              event: contractEvent.latePaymentRefunded,
+              date: new Date(),
+              actor: "stripe",
+              reason: `Auto-refunded late payment ${paymentIntentId} (${detail})`,
+            },
+          },
+        }
+      );
+    }
+  };
+
+  // Ban guard: if either party was suspended while checkout was open, refuse
+  // to activate the contract, auto-refund immediately, and never mint labels.
+  const [member, client] = await Promise.all([
+    contract.memberId ? memberRepository.findById(contract.memberId) : null,
+    contract.clientId ? userRepository.findById(contract.clientId) : null,
+  ]);
+  if (isAccountBanned(member) || isAccountBanned(client)) {
+    // Re-read to avoid refunding a concurrent delivery of the same payment_intent
+    // that already settled before the suspension landed.
+    const fresh = await ContractModel.findById(contractId);
+    if (
+      fresh?.paymentStatus === "paid" &&
+      (!paymentIntentId || fresh?.stripePaymentIntentId === paymentIntentId)
+    ) {
+      return;
+    }
+    console.warn(
+      `[STRIPE HOOK] Contract ${contractId} payment ${paymentIntentId} rejected — party suspended; auto-refunding.`
+    );
+    await refundLateContractPayment(fresh?.timeline || contract.timeline, "party suspended");
     return;
   }
 
@@ -429,17 +513,52 @@ async function handleContractPayment(session) {
   const platformFee = feeCents / 100;
   const taxFee = (session.total_details?.amount_tax || 0) / 100;
 
-  await ContractModel.findByIdAndUpdate(contractId, {
-    stripePaymentIntentId: session.payment_intent,
-    paymentStatus: "paid",
-    status: contractStatus.readyToShip,
-    payoutStatus: payoutStatus.pending,
-    payoutAmount,
-    platformFee,
-    taxFee,
-    baseCapturedCents: session.amount_total,
-    $push: { timeline: { event: contractEvent.paymentCompleted, date: new Date() } },
-  });
+  const updated = await ContractModel.findOneAndUpdate(
+    {
+      _id: contractId,
+      status: {
+        $in: [
+          contractStatus.pendingReview,
+          contractStatus.priceProposed,
+          contractStatus.awaitingPayment,
+        ],
+      },
+      paymentStatus: { $ne: "paid" },
+    },
+    {
+      stripePaymentIntentId: paymentIntentId,
+      paymentStatus: "paid",
+      status: contractStatus.readyToShip,
+      payoutStatus: payoutStatus.pending,
+      payoutAmount,
+      platformFee,
+      taxFee,
+      baseCapturedCents: session.amount_total,
+      $push: { timeline: { event: contractEvent.paymentCompleted, date: new Date() } },
+    },
+    { new: true }
+  );
+
+  if (!updated) {
+    // Re-read to distinguish a concurrent delivery of the same payment_intent
+    // from a contract that was canceled or moved out of unpaid states.
+    const fresh = await ContractModel.findById(contractId);
+    if (
+      fresh?.paymentStatus === "paid" &&
+      (!paymentIntentId || fresh?.stripePaymentIntentId === paymentIntentId)
+    ) {
+      await ensureLabels(contractId);
+      return;
+    }
+    console.warn(
+      `[STRIPE HOOK] Contract ${contractId} payment ${paymentIntentId} lost CAS (status=${fresh?.status}) — auto-refunding.`
+    );
+    await refundLateContractPayment(
+      fresh?.timeline || contract.timeline,
+      `contract status ${fresh?.status || "unavailable"}`
+    );
+    return;
+  }
 
   // Mark the proposal message as paid
   const updatedMessage = await MessageModel.findOneAndUpdate(
@@ -526,43 +645,53 @@ export async function handleChangeOrderPayment(session) {
   const platformFeeDollars = feeCents / 100;
   const payoutAmountDollars = (serviceCents - feeCents) / 100;
 
+  // Ban guard: if either party was suspended while checkout was open, skip
+  // transitioning to PAID and route straight to the late-payment auto-refund path.
+  const [member, client] = await Promise.all([
+    contract.memberId ? memberRepository.findById(contract.memberId) : null,
+    contract.clientId ? userRepository.findById(contract.clientId) : null,
+  ]);
+  const partyBanned = isAccountBanned(member) || isAccountBanned(client);
+
   const now = new Date();
-  const updated = await ContractModel.findOneAndUpdate(
-    {
-      _id: contractId,
-      status: { $in: CHANGE_ORDER_ELIGIBLE_STATUSES },
-      changeOrders: {
-        $elemMatch: {
-          _id: changeOrderId,
-          status: changeOrderStatus.pending,
+  const updated = partyBanned
+    ? null
+    : await ContractModel.findOneAndUpdate(
+        {
+          _id: contractId,
+          status: { $in: CHANGE_ORDER_ELIGIBLE_STATUSES },
+          changeOrders: {
+            $elemMatch: {
+              _id: changeOrderId,
+              status: changeOrderStatus.pending,
+            },
+          },
         },
-      },
-    },
-    {
-      $set: {
-        "changeOrders.$.status": changeOrderStatus.paid,
-        "changeOrders.$.stripePaymentIntentId": paymentIntentId,
-        "changeOrders.$.taxFee": taxFeeDollars,
-        "changeOrders.$.capturedCents": capturedCents,
-        "changeOrders.$.respondedAt": now,
-      },
-      $inc: {
-        supplementalServiceTotal: serviceDollars,
-        platformFee: platformFeeDollars,
-        payoutAmount: payoutAmountDollars,
-        taxFee: taxFeeDollars,
-      },
-      $push: {
-        timeline: {
-          event: contractEvent.changeOrderPaid,
-          date: now,
-          actor: "client",
-          reason: `Change order paid: ${existingCo?.title || changeOrderId} ($${serviceDollars.toFixed(2)})`,
+        {
+          $set: {
+            "changeOrders.$.status": changeOrderStatus.paid,
+            "changeOrders.$.stripePaymentIntentId": paymentIntentId,
+            "changeOrders.$.taxFee": taxFeeDollars,
+            "changeOrders.$.capturedCents": capturedCents,
+            "changeOrders.$.respondedAt": now,
+          },
+          $inc: {
+            supplementalServiceTotal: serviceDollars,
+            platformFee: platformFeeDollars,
+            payoutAmount: payoutAmountDollars,
+            taxFee: taxFeeDollars,
+          },
+          $push: {
+            timeline: {
+              event: contractEvent.changeOrderPaid,
+              date: now,
+              actor: "client",
+              reason: `Change order paid: ${existingCo?.title || changeOrderId} ($${serviceDollars.toFixed(2)})`,
+            },
+          },
         },
-      },
-    },
-    { new: true }
-  );
+        { new: true }
+      );
 
   if (!updated) {
     // Re-read to distinguish a concurrent PAID/REFUNDED webhook from a genuine late payment
@@ -676,6 +805,14 @@ export async function ensureLabels(contractId) {
     }
     const freshContract = await ContractModel.findById(contractId).select("status");
     if (freshContract?.status === contractStatus.canceled) {
+      return;
+    }
+    const [member, client] = await Promise.all([
+      fullContract.memberId ? memberRepository.findById(fullContract.memberId) : null,
+      fullContract.clientId ? userRepository.findById(fullContract.clientId) : null,
+    ]);
+    if (isAccountBanned(member) || isAccountBanned(client)) {
+      console.log(`[SHIPPING_SKIP] contract ${contractId}: party suspended`);
       return;
     }
     const alreadyHasInbound =

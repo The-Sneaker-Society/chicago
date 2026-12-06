@@ -5,6 +5,7 @@ import { userRepository } from "../users/user.repository.js";
 import { createPaymentIntent } from "../stripe/stripe.service";
 import { stripe } from "../stripe/config";
 import {
+  contractErrors,
   contractStatus,
   timelineEvent,
 } from "../contracts/contract.constants.js";
@@ -103,6 +104,12 @@ export const chatService = {
     if (!isParticipant) {
       throw new Error(chatErrors.CHAT_NOT_FOUND);
     }
+    if (chat.contractId) {
+      const contract = await contractRepository.findById(chat.contractId);
+      if (contract?.status === contractStatus.canceled) {
+        throw new Error(chatErrors.CHAT_CLOSED);
+      }
+    }
 
     const messageData = {
       senderId: requester.dbId,
@@ -144,6 +151,12 @@ export const chatService = {
     if (!contract.chatId) {
       throw new Error("NO_CHAT_FOR_CONTRACT");
     }
+    if (
+      contract.status === contractStatus.canceled ||
+      contract.status === contractStatus.completed
+    ) {
+      throw new Error(contractErrors.INVALID_TRANSITION);
+    }
 
     const brand = contract.shoeDetails?.brand || "";
     const model = contract.shoeDetails?.model || "";
@@ -179,6 +192,9 @@ export const chatService = {
       proposedPrice: price,
       status: contractStatus.priceProposed,
       $push: { timeline: { event: timelineEvent.priceProposedByMember || timelineEvent.priceProposed || "PRICE_PROPOSED_BY_MEMBER", date: new Date() } },
+      ...(checkoutSessionId
+        ? { $addToSet: { activeCheckoutSessionIds: checkoutSessionId } }
+        : {}),
     });
 
     const messageData = {

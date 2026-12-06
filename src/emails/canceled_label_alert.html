@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en" xmlns="http://www.w3.org/1999/xhtml">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Canceled Label Scanned Alert</title>
+  </head>
+  <body style="font-family: Arial, sans-serif; color: #153643; margin: 24px">
+    <h2>Alert: Shipping label scanned on canceled order</h2>
+    <p>
+      A carrier scan was received for a label belonging to canceled order
+      <strong>{{#if orderRef}}{{orderRef}}{{else}}{{contractId}}{{/if}}</strong>.
+    </p>
+    <ul>
+      <li><strong>Contract ID:</strong> {{contractId}}</li>
+      <li><strong>Leg:</strong> {{leg}}</li>
+      <li><strong>Tracking Number:</strong> {{trackingNumber}}</li>
+      <li><strong>Scan State:</strong> {{scanState}}</li>
+      <li><strong>Scanned At:</strong> {{scannedAt}}</li>
+    </ul>
+    <p>Please review this contract in the admin dashboard to coordinate package recovery or resolution.</p>
+  </body>
+</html>

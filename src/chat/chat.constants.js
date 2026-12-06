@@ -10,4 +10,5 @@
  */
 export const chatErrors = Object.freeze({
   CHAT_NOT_FOUND: "CHAT_NOT_FOUND",
+  CHAT_CLOSED: "CHAT_CLOSED",
 });

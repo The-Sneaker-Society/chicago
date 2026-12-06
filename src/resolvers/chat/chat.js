@@ -2,6 +2,7 @@ import { UserInputError } from "apollo-server-core";
 
 import { chatService } from "../../chat/chat.service.js";
 import { chatErrors } from "../../chat/chat.constants.js";
+import { contractErrors } from "../../contracts/contract.constants.js";
 import { requireAdmin, requireAuth, requireMember } from "../../auth/guards.js";
 
 import pubsub from "../../pubsub";
@@ -51,6 +52,9 @@ const Mutation = {
       if (e.message === chatErrors.CHAT_NOT_FOUND) {
         throw new UserInputError(" Chat does not exist");
       }
+      if (e.message === chatErrors.CHAT_CLOSED) {
+        throw new UserInputError("This order has been canceled and its chat is closed");
+      }
       throw e;
     }
   }),
@@ -80,6 +84,9 @@ const Mutation = {
       }
       if (e.message === "NO_CHAT_FOR_CONTRACT") {
         throw new Error("No chat exists for this contract");
+      }
+      if (e.message === contractErrors.INVALID_TRANSITION) {
+        throw new UserInputError("Cannot propose price on a closed contract");
       }
       throw new Error(e);
     }

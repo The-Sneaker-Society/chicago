@@ -11,6 +11,7 @@ import {
   partyRole,
   SUSPENSION_EMAIL_SUBJECT,
 } from "./moderation.constants.js";
+import { sweepContractsOnBan } from "./banContainment.js";
 
 const SUPPORT_EMAIL = () =>
   process.env.EMAIL_FROM || "support@thesneakersociety.com";
@@ -44,6 +45,7 @@ export const banAccount = async ({
   adminActor,
   internalReason,
   publicReason,
+  publish,
 } = {}) => {
   if (!partyId) throw new Error(moderationErrors.INVALID_PARTY_ID);
   const party = resolveParty(role);
@@ -84,6 +86,20 @@ export const banAccount = async ({
         err?.message || err
       );
     }
+  }
+
+  try {
+    await sweepContractsOnBan({
+      partyId,
+      partyRole: role,
+      adminActor,
+      publish,
+    });
+  } catch (err) {
+    console.error(
+      `[MODERATION] failed to sweep contracts for ${party.isMember ? "member" : "client"} ${partyId}:`,
+      err?.message || err
+    );
   }
 
   // Suppress suspension email on already-suspended accounts and legacy-ban upgrades

@@ -6,11 +6,13 @@ import { userRepository } from "../../users/user.repository.js";
 
 let mockShipmentsCreate;
 let mockTransactionsCreate;
+let mockRefundsCreate;
 
 jest.mock("shippo", () => ({
   Shippo: jest.fn().mockImplementation(() => ({
     shipments: { create: (...args) => mockShipmentsCreate(...args) },
     transactions: { create: (...args) => mockTransactionsCreate(...args) },
+    refunds: { create: (...args) => mockRefundsCreate(...args) },
   })),
 }));
 
@@ -78,6 +80,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   mockShipmentsCreate = jest.fn();
   mockTransactionsCreate = jest.fn();
+  mockRefundsCreate = jest.fn();
   process.env.SHIPPO_API_KEY = "shippo_test";
   userRepository.findById.mockResolvedValue(CLIENT);
   memberRepository.findById.mockResolvedValue(MEMBER);
@@ -203,5 +206,19 @@ describe("deferred outbound label", () => {
     const label = await shippingService.createOutboundLabel(contract());
 
     expect(label.insurancePremium).toBe(3.14);
+  });
+
+  test("refundLabel calls Shippo refunds.create with async:true and returns { id, status }", async () => {
+    mockRefundsCreate.mockResolvedValue({
+      objectId: "ref_shippo_1",
+      status: "QUEUED",
+    });
+
+    const res = await shippingService.refundLabel("txn_unused_1");
+    expect(mockRefundsCreate).toHaveBeenCalledWith({
+      transaction: "txn_unused_1",
+      async: true,
+    });
+    expect(res).toEqual({ id: "ref_shippo_1", status: "QUEUED" });
   });
 });

@@ -80,8 +80,10 @@ describe("Admin Dispute Dashboard & P&L (Feature 11)", () => {
       expect(result).toBe(true);
       expect(contractService.resolveDisputeForUser).toHaveBeenCalledWith("c1", {
         banMember: true,
+        banUser: undefined,
         reason: "Fraud",
         adminActor: "admin:admin_clerk_123",
+        publish: expect.any(Function),
       });
 
       await expect(
@@ -99,8 +101,10 @@ describe("Admin Dispute Dashboard & P&L (Feature 11)", () => {
       expect(result).toBe(true);
       expect(contractService.resolveDisputeForMember).toHaveBeenCalledWith("c1", {
         banUser: false,
+        banMember: undefined,
         reason: "Customer damage",
         adminActor: "admin:admin_clerk_123",
+        publish: expect.any(Function),
       });
 
       await expect(
@@ -120,8 +124,11 @@ describe("Admin Dispute Dashboard & P&L (Feature 11)", () => {
         refundCents: 5000,
         payoutCents: 5000,
         banBoth: false,
+        banUser: undefined,
+        banMember: undefined,
         reason: "Lost in transit",
         adminActor: "admin:admin_clerk_123",
+        publish: expect.any(Function),
       });
 
       await expect(
@@ -191,6 +198,7 @@ describe("Admin Dispute Dashboard & P&L (Feature 11)", () => {
         banMember: undefined,
         reason: "No need",
         adminActor: "admin:admin_clerk_123",
+        publish: expect.any(Function),
       });
 
       await expect(
@@ -288,6 +296,7 @@ describe("Admin Dispute Dashboard & P&L (Feature 11)", () => {
         banMember: true,
         reason: "Return",
         adminActor: "admin:admin_clerk_123",
+        publish: expect.any(Function),
       });
       await expect(
         contractResolvers.Mutation.approveReturnForRefund(null, { contractId: "c1", refundCents: 5000 }, memberCtx)
